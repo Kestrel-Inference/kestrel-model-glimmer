@@ -1,0 +1,25 @@
+[package]
+name = "kestrel-model-glimmer"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kestrel-backend = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-backend-abi = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-chat = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-dflash2 = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-engine = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-kv = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-model-abi = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-model-glimmer-ext = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-model-protocol = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-models = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-plan = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-vision = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-vision-ext = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+kestrel-weights = { git = "https://github.com/Kestrel-Inference/kestrel-core.git", tag = "v1.0.0" }
+serde_json = "1"

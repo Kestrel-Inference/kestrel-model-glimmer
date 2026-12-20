@@ -1,0 +1,22 @@
+{
+  "name": "kestrel-model-glimmer",
+  "packageVersion": "1.0.0",
+  "abiMajor": 1,
+  "abiMinor": 0,
+  "modelFamily": "muse_glimmer",
+  "architecture": "MuseGlimmerForConditionalGeneration",
+  "capabilities": [
+    "quantized_weights",
+    "tokenizer",
+    "chat",
+    "tools",
+    "reasoning"
+  ],
+  "library": {
+    "windowsX64": "kestrel_model_glimmer.dll",
+    "linuxX64": "libkestrel_model_glimmer.so",
+    "linuxArm64": "libkestrel_model_glimmer.so",
+    "macosArm64": "libkestrel_model_glimmer.dylib"
+  },
+  "runtimeDependencies": []
+}
