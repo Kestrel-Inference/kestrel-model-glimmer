@@ -236,11 +236,11 @@ impl MatrixPreparer<'_> {
                 .prepare_f32_matrix(&fused.name, &fused.shape, &values)
                 .map(Some);
         }
-        let gate_nvfp4 = gate_keys.as_ref().is_some_and(LinearQuantKeys::is_nvfp4);
-        let up_nvfp4 = up_keys.as_ref().is_some_and(LinearQuantKeys::is_nvfp4);
-        if gate_nvfp4 && up_nvfp4 {
-            let gate_keys = gate_keys.as_ref().expect("nvfp4 keys");
-            let up_keys = up_keys.as_ref().expect("nvfp4 keys");
+        if let Some((gate_keys, up_keys)) = gate_keys
+            .as_ref()
+            .zip(up_keys.as_ref())
+            .filter(|(gate, up)| gate.is_nvfp4() && up.is_nvfp4())
+        {
             let (g_codes, g_scales, g_global) =
                 read_nvfp4_parts(self, &gate.name, &gate.shape, gate_keys)?;
             let (u_codes, u_scales, u_global) =
@@ -257,10 +257,14 @@ impl MatrixPreparer<'_> {
                     effective_global_scale: u_global,
                 },
             ];
-            let (codes, scales) =
-                nvfp4_concat_rows(&parts, gate.shape[0] as usize, gate.shape[1] as usize).map_err(
-                    |error| ModelError::Weights(format!("{}+{}: {error}", gate.name, up.name)),
-                )?;
+            let (codes, scales) = nvfp4_concat_rows(
+                &parts,
+                usize::try_from(gate.shape[0])
+                    .map_err(|_| ModelError::Weights("tensor dimension exceeds usize".into()))?,
+                usize::try_from(gate.shape[1])
+                    .map_err(|_| ModelError::Weights("tensor dimension exceeds usize".into()))?,
+            )
+            .map_err(|error| ModelError::Weights(format!("{}+{}: {error}", gate.name, up.name)))?;
             let shape = vec![gate.shape[0] * 2, gate.shape[1]];
             let label = format!("{}+{}", gate.name, up.name);
             prepare_nvfp4(self.ctx, &label, &shape, &codes, &scales).map(Some)

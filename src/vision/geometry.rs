@@ -119,13 +119,7 @@ fn round_ties_even(value: f64) -> i64 {
     if !value.is_finite() {
         return 0;
     }
-    let floor = value.floor();
-    let diff = value - floor;
-    if diff > 0.5 || (diff == 0.5 && (floor as i64) % 2 != 0) {
-        floor as i64 + 1
-    } else {
-        floor as i64
-    }
+    value.round_ties_even() as i64
 }
 
 /// Plans the resized geometry for one image using the official
@@ -260,7 +254,7 @@ pub fn vision_window_plan(
                     count += 1;
                 }
             }
-            let last = *cu.last().expect("cu starts at 0");
+            let last = *cu.last().ok_or("missing initial vision window offset")?;
             let next = i32::try_from(count)
                 .ok()
                 .and_then(|count| last.checked_add(count))

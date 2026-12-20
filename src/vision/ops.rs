@@ -123,7 +123,10 @@ pub(crate) struct VisionExecutor<'a> {
 }
 
 impl VisionExecutor<'_> {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn linear(
         &self,
         input: &Buffer,
@@ -150,7 +153,10 @@ impl VisionExecutor<'_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn layernorm(
         &self,
         input: &Buffer,
@@ -224,7 +230,10 @@ impl VisionExecutor<'_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn rope_2d(
         &self,
         q: &Buffer,
@@ -262,7 +271,10 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn varlen_sdpa(
         &self,
         q: &Buffer,
@@ -302,7 +314,10 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn row_gather(
         &self,
         src: &Buffer,
@@ -326,7 +341,10 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn spatial_merge_pixel_shuffle(
         &self,
         input: &Buffer,
@@ -366,7 +384,10 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn normalize_patchify(
         &self,
         src: &Buffer,
@@ -403,7 +424,10 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub(crate) fn rms_norm(
         &self,
         input: &Buffer,

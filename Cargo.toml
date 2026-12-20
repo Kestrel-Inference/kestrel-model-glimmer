@@ -4,6 +4,13 @@ version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

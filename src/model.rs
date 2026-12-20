@@ -121,8 +121,23 @@ pub(crate) fn resolve_kv_extension(
     }
 }
 
+pub(crate) struct ModelLoad {
+    pub compute_dtype: u32,
+    pub max_context: usize,
+    pub block_size: usize,
+    pub num_kv_blocks: usize,
+    pub max_sequences: usize,
+    pub prefill_chunk_tokens: usize,
+    pub quant: GlimmerWeightQuant,
+    pub kv_quant: GlimmerKvQuant,
+    pub stream_from: Option<std::sync::Arc<WeightReader>>,
+}
+
 impl GlimmerModel {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     pub fn load(
         ctx: &Context,
         stream: &Stream,
@@ -137,6 +152,43 @@ impl GlimmerModel {
         quant: GlimmerWeightQuant,
         kv_quant: GlimmerKvQuant,
     ) -> Result<Self, ModelError> {
+        Self::load_planned(
+            ctx,
+            stream,
+            config,
+            reader,
+            ModelLoad {
+                compute_dtype,
+                max_context,
+                block_size,
+                num_kv_blocks,
+                max_sequences,
+                prefill_chunk_tokens,
+                quant,
+                kv_quant,
+                stream_from: None,
+            },
+        )
+    }
+
+    pub(crate) fn load_planned(
+        ctx: &Context,
+        stream: &Stream,
+        config: GlimmerConfig,
+        reader: &WeightReader,
+        load: ModelLoad,
+    ) -> Result<Self, ModelError> {
+        let ModelLoad {
+            compute_dtype,
+            max_context,
+            block_size,
+            num_kv_blocks,
+            max_sequences,
+            prefill_chunk_tokens,
+            quant,
+            kv_quant,
+            stream_from,
+        } = load;
         if max_context == 0 {
             return Err(ModelError::InvalidInput(
                 "max_context must be positive".to_string(),
@@ -189,7 +241,7 @@ impl GlimmerModel {
             quant,
             kv_quant,
         };
-        let weights = load_weights(ctx, stream, reader, &settings)?;
+        let weights = load_weights(ctx, stream, reader, &settings, stream_from.as_ref())?;
         let vision = load_vision_runtime(ctx, stream, reader, &config, compute_dtype, elem_size)?;
         let vocab = config.text.vocab_size as u64;
         let logits = device::alloc_shape(ctx, &[1, vocab], elem_size)?;
@@ -453,7 +505,9 @@ impl GlimmerModel {
     /// already fails closed at load without it. Draft tap capture always
     /// disables graph capture/replay.
     pub(crate) fn decode_graph_eligible(&self) -> bool {
-        self.tap_layers.is_none() && self.ops.is_some()
+        self.tap_layers.is_none()
+            && self.ops.is_some()
+            && self.weights.layers.iter().all(|l| l.mlp.is_resident())
     }
 
     pub(crate) fn workspace_generation(&self) -> u64 {
@@ -733,40 +787,4 @@ impl GlimmerModel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::resolve_kv_extension;
-    use crate::kv_quant::GlimmerKvQuant;
-    use kestrel_backend::BackendError;
-    use kestrel_backend_abi::KESTREL_ERR_UNSUPPORTED;
-
-    #[test]
-    fn quantized_kv_fails_closed_when_extension_is_missing() {
-        for quant in [
-            GlimmerKvQuant::Int8,
-            GlimmerKvQuant::Fp8,
-            GlimmerKvQuant::W4,
-        ] {
-            let error = resolve_kv_extension(
-                quant,
-                Err(BackendError::status(
-                    "query_extension",
-                    KESTREL_ERR_UNSUPPORTED,
-                )),
-            )
-            .expect_err("quantized KV must require glimmer.ops");
-            assert!(matches!(error, kestrel_models::ModelError::Unsupported(_)));
-            let message = error.to_string();
-            assert!(message.contains("glimmer.ops"), "{message}");
-            assert!(message.contains(quant.name()), "{message}");
-        }
-        let dense = resolve_kv_extension(
-            GlimmerKvQuant::None,
-            Err(BackendError::status(
-                "query_extension",
-                KESTREL_ERR_UNSUPPORTED,
-            )),
-        )
-        .expect("dense KV allows host softcap fallback");
-        assert!(dense.is_none());
-    }
-}
+mod tests;

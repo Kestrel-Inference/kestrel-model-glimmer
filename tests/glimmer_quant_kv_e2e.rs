@@ -59,7 +59,10 @@ fn read_logits(
     kestrel_weights::decode_to_f32(&bytes, model.compute_dtype()).expect("decode logits")
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fixtures specify independent tensor shapes and reference inputs"
+)]
 fn run_prefill_and_decode(
     plugin_path: &Path,
     model_dir: &Path,

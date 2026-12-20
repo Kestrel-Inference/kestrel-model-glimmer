@@ -36,7 +36,9 @@ pub(super) struct BaseCreateConfig<'a> {
 pub(super) fn parse_engine_config(
     base: BaseCreateConfig<'_>,
     options_json: &[u8],
-) -> Result<GlimmerEngineConfig, String> {
+) -> Result<(GlimmerEngineConfig, bool), String> {
+    let mut stream_mlp = false;
+    let mut ram_limit = None;
     let options = parse_options_object(options_json)?;
     let mut dense_quant: Option<GlimmerWeightQuant> = None;
     let mut kv_quant: Option<GlimmerKvQuant> = None;
@@ -48,6 +50,15 @@ pub(super) fn parse_engine_config(
     let mut dflash2_dense_quant: Option<DraftDenseQuant> = None;
     for (key, value) in &options {
         match key.as_str() {
+            "streamMlp" => stream_mlp = bool_option(key, value)?,
+            "tierRamMb" | "tierSsdMb" => {
+                let bytes = u64_option(key, value)?
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| format!("{key} overflows bytes"))?;
+                if key == "tierRamMb" {
+                    ram_limit = Some(bytes);
+                }
+            }
             "denseQuant" => {
                 let text = string_option(key, value)?;
                 dense_quant = Some(
@@ -102,22 +113,33 @@ pub(super) fn parse_engine_config(
     } else {
         default_dflash2_sidecar_dir(base.model_dir)
     };
-    Ok(GlimmerEngineConfig {
-        max_context: base.max_context,
-        max_sequences: base.max_sequences,
-        block_size: base.block_size,
-        compute_dtype: base.compute_dtype,
-        kv_blocks_override: base.kv_blocks_override,
-        prefill_chunk_tokens: prefill_chunk_tokens.unwrap_or(DEFAULT_PREFILL_CHUNK_TOKENS),
-        post_load_vram_reserve_bytes: vram_reserve_bytes
-            .unwrap_or(DEFAULT_POST_LOAD_VRAM_RESERVE_BYTES),
-        dense_quant,
-        kv_quant,
-        prefix_cache_bytes,
-        dflash2_model_dir: resolved_dflash2_dir,
-        disable_dflash2: disable_dflash2.unwrap_or(false),
-        dflash2_dense_quant,
-    })
+    if let Some(limit) = ram_limit {
+        let resolved = crate::prefix::resolve_prefix_cache_bytes(prefix_cache_bytes)
+            .map_err(|e| e.to_string())?;
+        if resolved > limit {
+            return Err("prefixCacheMb exceeds tierRamMb".into());
+        }
+        prefix_cache_bytes = Some(resolved);
+    }
+    Ok((
+        GlimmerEngineConfig {
+            max_context: base.max_context,
+            max_sequences: base.max_sequences,
+            block_size: base.block_size,
+            compute_dtype: base.compute_dtype,
+            kv_blocks_override: base.kv_blocks_override,
+            prefill_chunk_tokens: prefill_chunk_tokens.unwrap_or(DEFAULT_PREFILL_CHUNK_TOKENS),
+            post_load_vram_reserve_bytes: vram_reserve_bytes
+                .unwrap_or(DEFAULT_POST_LOAD_VRAM_RESERVE_BYTES),
+            dense_quant,
+            kv_quant,
+            prefix_cache_bytes,
+            dflash2_model_dir: resolved_dflash2_dir,
+            disable_dflash2: disable_dflash2.unwrap_or(false),
+            dflash2_dense_quant,
+        },
+        stream_mlp,
+    ))
 }
 
 fn parse_options_object(options_json: &[u8]) -> Result<Map<String, Value>, String> {
@@ -214,7 +236,7 @@ mod tests {
     }
 
     fn parse(json: &str) -> Result<crate::engine::GlimmerEngineConfig, String> {
-        parse_engine_config(base(), json.as_bytes())
+        parse_engine_config(base(), json.as_bytes()).map(|pair| pair.0)
     }
 
     #[test]
@@ -237,7 +259,7 @@ mod tests {
         assert!(!config.disable_dflash2);
         assert_eq!(config.dflash2_dense_quant, None);
         assert_eq!(
-            parse_engine_config(base(), b"").expect("empty bytes"),
+            parse_engine_config(base(), b"").expect("empty bytes").0,
             config
         );
     }
@@ -312,7 +334,8 @@ mod tests {
             },
             b"{}",
         )
-        .expect("auto sidecar");
+        .expect("auto sidecar")
+        .0;
         assert_eq!(parsed.dflash2_model_dir, Some(sidecar.clone()));
         let disabled = parse_engine_config(
             BaseCreateConfig {
@@ -325,7 +348,8 @@ mod tests {
             },
             br#"{"disableDflash2": true}"#,
         )
-        .expect("disabled auto sidecar");
+        .expect("disabled auto sidecar")
+        .0;
         assert!(disabled.dflash2_model_dir.is_none());
         assert!(disabled.disable_dflash2);
         let _ = std::fs::remove_dir_all(&dir);

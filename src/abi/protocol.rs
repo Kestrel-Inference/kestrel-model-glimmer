@@ -634,15 +634,11 @@ pub(super) unsafe extern "C" fn output_parser_push(
     let final_flush = args.flags & 1 != 0;
     // SAFETY: parser handle is live and exclusively borrowed by the host.
     let handle = unsafe { &mut *parser.cast::<ParserHandle>() };
-    let retry = matches!(
-        handle.pending.as_ref(),
-        Some(pending) if pending.final_flush == final_flush && pending.tokens.as_slice() == tokens
-    );
-    let (events_bytes, flags) = if retry {
-        let pending = handle
-            .pending
-            .as_ref()
-            .expect("retry requires a pending result");
+    let pending = handle.pending.as_ref().filter(|pending| {
+        pending.final_flush == final_flush && pending.tokens.as_slice() == tokens
+    });
+    let retry = pending.is_some();
+    let (events_bytes, flags) = if let Some(pending) = pending {
         (pending.events_json.clone(), pending.flags)
     } else {
         handle.pending = None;

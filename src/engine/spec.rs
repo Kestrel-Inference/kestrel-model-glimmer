@@ -265,7 +265,10 @@ impl SpecRunner<'_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     fn emit<F>(
         &mut self,
         request_index: usize,

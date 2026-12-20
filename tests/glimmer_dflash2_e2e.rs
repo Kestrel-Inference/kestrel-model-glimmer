@@ -51,6 +51,25 @@ fn draft_fixture(model_dir: &Path) -> TempDir {
 }
 
 #[test]
+fn streamed_feed_forward_matches_resident_prefill_and_decode() {
+    let plugin = require_plugin_path();
+    let dir = model_fixture();
+    let config = engine_config(None, 2, Some(0));
+    let mut resident = GlimmerEngine::load(&plugin, dir.path(), config.clone()).unwrap();
+    let stage = kestrel_engine::StageBackend {
+        plugin_path: plugin,
+        device_index: 0,
+    };
+    let mut streamed =
+        GlimmerEngine::load_stages_with_streaming(&[stage], dir.path(), config, true).unwrap();
+    let requests = [greedy_request(&PROMPT, 10)];
+    assert_eq!(
+        resident.generate_batch(&requests).unwrap(),
+        streamed.generate_batch(&requests).unwrap()
+    );
+}
+
+#[test]
 fn greedy_dflash2_matches_baseline_with_taps_and_stats() {
     let plugin = require_plugin_path();
     let model_dir = model_fixture();

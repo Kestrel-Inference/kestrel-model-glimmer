@@ -158,7 +158,10 @@ impl VisionRuntime {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+    )]
     fn encode_single(
         &self,
         exec: &VisionExecutor<'_>,
@@ -235,10 +238,15 @@ impl VisionRuntime {
             &scratch.inverse_index,
             &inverse_index,
         )?;
-        let cu_full = [0i32, patches as i32];
+        let dimension = |value| {
+            i32::try_from(value).map_err(|_| {
+                ModelError::InvalidInput(format!("vision dimension {value} exceeds i32"))
+            })
+        };
+        let cu_full = [0i32, dimension(patches)?];
         copy_i32s(exec.ctx, exec.stream, &scratch.cu_full, &cu_full)?;
         copy_i32s(exec.ctx, exec.stream, &scratch.cu_window, &cu_window)?;
-        let grid_hw = [image.grid_h as i32, image.grid_w as i32];
+        let grid_hw = [dimension(image.grid_h)?, dimension(image.grid_w)?];
         copy_i32s(exec.ctx, exec.stream, &scratch.grid_hw, &grid_hw)?;
         copy_i32s(exec.ctx, exec.stream, &scratch.cu_merge, &cu_full)?;
 

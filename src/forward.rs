@@ -150,7 +150,10 @@ pub(crate) struct MediaScatterDevice<'a> {
     pub(crate) text_hidden: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+)]
 pub(crate) fn run_forward_prepared(
     config: &GlimmerConfig,
     dtype: u32,
@@ -417,7 +420,7 @@ fn run_forward_with_env(
                     num_kv_heads,
                     head_dim,
                     max_context: env.max_context as u64,
-                    rotary_dim: config.head_dim as u32,
+                    rotary_dim: device::to_u32(head_dim, "rotary_dim")?,
                 },
             )?;
         }
@@ -547,35 +550,37 @@ fn run_forward_with_env(
                 eps: config.rms_norm_eps,
             },
         )?;
-        gemm(
-            env,
-            &ws.norm,
-            &layer.mlp_gate_up,
-            &ws.gate_up,
-            tokens,
-            hidden,
-            intermediate * 2,
-        )?;
-        device::silu_and_mul(
-            env.ctx,
-            env.stream,
-            env.dtype,
-            &SiluMulOp {
-                input: &ws.gate_up,
-                out: &ws.mlp_mid,
-                rows: tokens,
-                width: intermediate,
-            },
-        )?;
-        gemm(
-            env,
-            &ws.mlp_mid,
-            &layer.mlp_down_proj,
-            &ws.o_out,
-            tokens,
-            intermediate,
-            hidden,
-        )?;
+        layer.mlp.run(env.ctx, env.stream, env.dtype, |mlp| {
+            gemm(
+                env,
+                &ws.norm,
+                &mlp.gate_up,
+                &ws.gate_up,
+                tokens,
+                hidden,
+                intermediate * 2,
+            )?;
+            device::silu_and_mul(
+                env.ctx,
+                env.stream,
+                env.dtype,
+                &SiluMulOp {
+                    input: &ws.gate_up,
+                    out: &ws.mlp_mid,
+                    rows: tokens,
+                    width: intermediate,
+                },
+            )?;
+            gemm(
+                env,
+                &ws.mlp_mid,
+                &mlp.down,
+                &ws.o_out,
+                tokens,
+                intermediate,
+                hidden,
+            )
+        })?;
         device::rms_norm(
             env.ctx,
             env.stream,

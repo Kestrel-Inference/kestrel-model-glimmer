@@ -54,7 +54,10 @@ pub(crate) fn validate_tap_layers(
 
 /// Copies the post-FFN residual for all packed tokens of the current forward
 /// pass into tap slot `slot` for `layer_idx`, when that layer is captured.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+)]
 pub(crate) fn capture_layer_tap(
     ctx: &Context,
     stream: &Stream,

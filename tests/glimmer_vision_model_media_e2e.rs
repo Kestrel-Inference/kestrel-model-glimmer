@@ -28,7 +28,10 @@ const BLOCK_SIZE: usize = 4;
 const KV_BLOCKS: usize = 64;
 const WEIGHT_SEED: u64 = 0x51A7;
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "Preserve the typed tensor tuple at this boundary"
+)]
 fn build_fixture() -> (
     TempDir,
     GlimmerConfig,

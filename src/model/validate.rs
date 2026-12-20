@@ -9,7 +9,10 @@ use crate::kv_layout::{SlidingKvLayout, validate_sliding_batch_input};
 use crate::model::{GlimmerForwardInput, GlimmerMediaScatter};
 use kestrel_models::ModelError;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+)]
 pub(crate) fn validate_forward_input(
     config: &GlimmerConfig,
     input: &GlimmerForwardInput<'_>,

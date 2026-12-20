@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "Each integration binary uses a subset of the shared fixture"
+)]
 
 //! Naive pure-Rust reference implementation of the Muse-Glimmer text forward
 //! formulas from `modeling_muse_glimmer.py`, matching the reference backend's

@@ -31,7 +31,9 @@ use crate::kv_quant::GlimmerKvQuant;
 const LANGUAGE_PREFIX: &str = "model.language_model.";
 const DENSE_QUANT_ENV: &str = "KESTREL_DENSE_QUANT";
 
+mod mlp;
 mod quant;
+use mlp::Mlp;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorSpec {
@@ -187,8 +189,7 @@ pub(crate) struct GlimmerLayerWeights {
     pub(crate) v_proj: PreparedWeight,
     pub(crate) o_proj: PreparedWeight,
     pub(crate) attn_gate_proj: PreparedWeight,
-    pub(crate) mlp_gate_up: PreparedWeight,
-    pub(crate) mlp_down_proj: PreparedWeight,
+    pub(crate) mlp: Mlp,
     pub(crate) q_norm: Buffer,
     pub(crate) k_norm: Buffer,
     pub(crate) kv_cache: LayerKvCache,
@@ -222,6 +223,7 @@ pub(crate) fn load_weights(
     stream: &Stream,
     reader: &WeightReader,
     settings: &LoadSettings<'_>,
+    stream_from: Option<&std::sync::Arc<WeightReader>>,
 ) -> Result<GlimmerWeights, ModelError> {
     let preparer = MatrixPreparer {
         ctx,
@@ -317,11 +319,7 @@ pub(crate) fn load_weights(
         let attn_gate_proj = preparer
             .prepare_matrix(&layer_specs.attn_gate_proj)
             .map_err(|error| layer_error(layer_idx, error))?;
-        let mlp_gate_up = preparer
-            .prepare_gate_up(&layer_specs.mlp_gate_proj, &layer_specs.mlp_up_proj)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let mlp_down_proj = preparer
-            .prepare_matrix(&layer_specs.mlp_down_proj)
+        let mlp = Mlp::load(&preparer, layer_specs, stream_from)
             .map_err(|error| layer_error(layer_idx, error))?;
         let head_dim = settings.config.text.head_dim;
         let q_norm = load_constant_vector(
@@ -395,8 +393,7 @@ pub(crate) fn load_weights(
             v_proj,
             o_proj,
             attn_gate_proj,
-            mlp_gate_up,
-            mlp_down_proj,
+            mlp,
             q_norm,
             k_norm,
             kv_cache: LayerKvCache { k_cache, v_cache },
@@ -422,7 +419,10 @@ fn layer_error(layer_idx: usize, error: ModelError) -> ModelError {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep tensor geometry and allocation policy explicit during loading"
+)]
 fn allocate_kv_cache(
     ctx: &Context,
     kv_quant: GlimmerKvQuant,

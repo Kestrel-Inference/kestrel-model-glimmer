@@ -46,6 +46,15 @@ impl GlimmerEngine {
         model_dir: &Path,
         config: GlimmerEngineConfig,
     ) -> Result<Self, EngineError> {
+        Self::load_stages_with_streaming(backends, model_dir, config, false)
+    }
+
+    pub fn load_stages_with_streaming(
+        backends: &[kestrel_engine::StageBackend],
+        model_dir: &Path,
+        config: GlimmerEngineConfig,
+        force_stream: bool,
+    ) -> Result<Self, EngineError> {
         config.validate_limits()?;
         let prefix_cache_bytes = prefix::resolve_prefix_cache_bytes(config.prefix_cache_bytes)?;
         let backend = match backends {
@@ -62,7 +71,7 @@ impl GlimmerEngine {
             }
         };
         let model_config = GlimmerConfig::from_dir(model_dir)?;
-        let reader = WeightReader::open(model_dir)?;
+        let reader = std::sync::Arc::new(WeightReader::open(model_dir)?);
         let plugin = Plugin::load(&backend.plugin_path).map_err(backend_error)?;
         let device_count = plugin.device_count();
         if device_count == 0 {
@@ -108,7 +117,7 @@ impl GlimmerEngine {
             )?),
             None => None,
         };
-        let mut weight_bytes =
+        let (mut weight_bytes, mlp_savings) =
             planned_weights(&model_config.text, &reader, dense_quant, elem_size)?;
         weight_bytes = weight_bytes
             .checked_add(planned_vision_weights(
@@ -194,7 +203,11 @@ impl GlimmerEngine {
             kv_blocks_per_stage,
             kv_cache_resident: true,
         };
-        let plan = plan_execution_with_fixed_overhead(&candidates, &plan_request, fixed_overhead)?;
+        let fixed = fixed_overhead
+            .checked_add(config.post_load_vram_reserve_bytes)
+            .ok_or_else(|| EngineError::InvalidArgument("VRAM reserve overflow".into()))?;
+        let (plan, stream_mlp) =
+            fit_weights(&candidates, plan_request, fixed, mlp_savings, force_stream)?;
         validate_stage_plan(&plan, 1, model_config.text.num_hidden_layers)?;
         let stage = plan
             .stages
@@ -215,19 +228,22 @@ impl GlimmerEngine {
             .open_context(stage.device.device_index)
             .map_err(backend_error)?;
         let stream = context.create_stream().map_err(backend_error)?;
-        let mut model = GlimmerModel::load(
+        let mut model = GlimmerModel::load_planned(
             &context,
             &stream,
             model_config.clone(),
             &reader,
-            stage.compute_dtype,
-            plan.max_context,
-            plan.block_size,
-            stage.num_kv_blocks,
-            plan.max_sequences,
-            config.prefill_chunk_tokens,
-            dense_quant,
-            kv_quant,
+            crate::model::ModelLoad {
+                compute_dtype: stage.compute_dtype,
+                max_context: plan.max_context,
+                block_size: plan.block_size,
+                num_kv_blocks: stage.num_kv_blocks,
+                max_sequences: plan.max_sequences,
+                prefill_chunk_tokens: config.prefill_chunk_tokens,
+                kv_quant,
+                quant: dense_quant,
+                stream_from: stream_mlp.then(|| std::sync::Arc::clone(&reader)),
+            },
         )?;
         let (draft, ring_snapshot) = match draft_plan.as_ref() {
             Some(draft_plan) => {
@@ -284,4 +300,50 @@ impl GlimmerEngine {
             decode_graph_suppressed: false,
         })
     }
+}
+
+fn fit_weights(
+    devices: &[DeviceCandidate],
+    mut request: PlanRequest,
+    fixed: u64,
+    savings: u64,
+    force: bool,
+) -> Result<(kestrel_plan::ExecutionPlan, bool), EngineError> {
+    let needed = request
+        .max_context
+        .div_ceil(request.block_size)
+        .checked_mul(request.max_sequences)
+        .ok_or_else(|| EngineError::InvalidArgument("KV block count overflow".into()))?;
+    let blocks = request.kv_blocks_per_stage.unwrap_or(needed);
+    if devices
+        .iter()
+        .all(|d| d.caps.vram_total_bytes > 0 || d.caps.vram_free_bytes > 0)
+    {
+        request.kv_blocks_per_stage = None;
+    }
+    let fit = |req: &PlanRequest| {
+        let mut plan = plan_execution_with_fixed_overhead(devices, req, fixed)?;
+        for stage in &mut plan.stages {
+            if stage.num_kv_blocks < blocks {
+                return Err(kestrel_plan::PlanError::InsufficientMemory(
+                    "requested KV blocks exceed capacity".into(),
+                ));
+            }
+            stage.num_kv_blocks = blocks;
+        }
+        Ok(plan)
+    };
+    if !force {
+        match fit(&request) {
+            Ok(plan) => return Ok((plan, false)),
+            Err(kestrel_plan::PlanError::InsufficientMemory(_)) if savings > 0 => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    request.model.weight_bytes = request
+        .model
+        .weight_bytes
+        .checked_sub(savings)
+        .ok_or_else(|| EngineError::InvalidArgument("invalid MLP weight estimate".into()))?;
+    Ok((fit(&request)?, true))
 }

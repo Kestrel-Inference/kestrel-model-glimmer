@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "Each integration binary uses a subset of the shared fixture"
+)]
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};

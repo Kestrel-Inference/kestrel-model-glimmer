@@ -20,7 +20,10 @@ use kestrel_weights::{decode_to_f32, encode_f32_values};
 use crate::forward::{AttentionMetadata, ForwardEnv, Workspace, dense_view};
 use crate::weights::GlimmerLayerWeights;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+)]
 pub(crate) fn run_quant_attention(
     env: &ForwardEnv<'_>,
     layer: &GlimmerLayerWeights,

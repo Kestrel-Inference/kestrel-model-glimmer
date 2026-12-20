@@ -77,7 +77,7 @@ pub(super) unsafe extern "C" fn engine_create(
         Ok(bytes) => bytes,
         Err(status) => return status,
     };
-    let config = match parse_engine_config(
+    let (config, stream_mlp) = match parse_engine_config(
         BaseCreateConfig {
             max_context: raw.max_context as usize,
             max_sequences: raw.max_sequences as usize,
@@ -96,7 +96,7 @@ pub(super) unsafe extern "C" fn engine_create(
         device_index: raw.device_index,
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        GlimmerEngine::load_stages(&[backend], &model_dir, config)
+        GlimmerEngine::load_stages_with_streaming(&[backend], &model_dir, config, stream_mlp)
     }));
     match result {
         Ok(Ok(engine)) => {
@@ -165,29 +165,64 @@ pub(super) unsafe extern "C" fn engine_stats(
     KESTREL_OK
 }
 
+/// # Safety
+/// The output and its token buffer must remain writable for this call.
+unsafe fn write_output(
+    ptr: *mut KestrelModelOutput,
+    output: &kestrel_engine::GenerateOutput,
+    limit: usize,
+) -> Result<(), KestrelStatus> {
+    if output.tokens.len() > limit {
+        return Err(KESTREL_ERR_INTERNAL);
+    }
+    // SAFETY: the caller validated the output pointer and token buffer.
+    let raw_output = unsafe { &mut *ptr };
+    let Ok(tokens_len) = u32::try_from(output.tokens.len()) else {
+        return Err(KESTREL_ERR_INTERNAL);
+    };
+    if tokens_len > raw_output.tokens_capacity {
+        return Err(KESTREL_ERR_INTERNAL);
+    }
+    for (slot, &token) in output.tokens.iter().enumerate() {
+        // SAFETY: write within caller allocation bounded above.
+        unsafe { raw_output.tokens.add(slot).write(token) };
+    }
+    raw_output.tokens_len = tokens_len;
+    raw_output.finish_reason = match output.finish_reason {
+        FinishReason::Length => KESTREL_MODEL_FINISH_LENGTH,
+        FinishReason::StopToken => KESTREL_MODEL_FINISH_STOP_TOKEN,
+    };
+    Ok(())
+}
+
 struct CallbackState {
     callback: KestrelModelTokenCallback,
     user_data: *mut c_void,
-    panicked: bool,
+    failed: bool,
 }
 
-pub(super) unsafe extern "C" fn engine_generate(
-    engine: *mut KestrelModelEngine,
-    args: *const KestrelModelBatchArgs,
-) -> KestrelStatus {
-    if engine.is_null() || args.is_null() {
-        return KESTREL_ERR_INVALID_ARG;
+impl CallbackState {
+    fn emit(&mut self, index: usize, token: u32, count: usize) {
+        if self.failed {
+            return;
+        }
+        let Some(index) = u32::try_from(index).ok().filter(|&i| (i as usize) < count) else {
+            self.failed = true;
+            return;
+        };
+        self.failed = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the caller keeps the callback and its data live for this batch.
+            unsafe { (self.callback)(self.user_data, index, token) };
+        }))
+        .is_err();
     }
-    let raw_args = match read_model_batch_args(args) {
-        Ok(args) => args,
-        Err(status) => return status,
-    };
-    if raw_args.num_requests == 0 {
-        return KESTREL_OK;
-    }
-    if raw_args.requests.is_null() || raw_args.outputs.is_null() {
-        return KESTREL_ERR_INVALID_ARG;
-    }
+}
+
+/// # Safety
+/// The caller provides `num_requests` entries for each non-null input array.
+unsafe fn parse_batch(
+    raw_args: &KestrelModelBatchArgs,
+) -> Result<Vec<GenerateRequest>, KestrelStatus> {
     let count = raw_args.num_requests as usize;
     let session_ids = if !raw_args.session_ids.is_null() {
         // SAFETY: trailing array contains num_requests u64 entries for this call.
@@ -211,7 +246,7 @@ pub(super) unsafe extern "C" fn engine_generate(
         && maxes.iter().any(|&max_tokens| max_tokens > 0)
         && thinking_close_tokens.is_none()
     {
-        return KESTREL_ERR_INVALID_ARG;
+        return Err(KESTREL_ERR_INVALID_ARG);
     }
     let mut requests = Vec::with_capacity(count);
     for index in 0..count {
@@ -220,14 +255,9 @@ pub(super) unsafe extern "C" fn engine_generate(
         let session_id = session_ids.map_or(0, |ids| ids[index]);
         let thinking_budget = match thinking_budget_max {
             Some(maxes) if maxes[index] > 0 => {
-                let close_token = match thinking_close_tokens {
-                    Some(close) => close[index],
-                    None => return KESTREL_ERR_INVALID_ARG,
-                };
-                let max_tokens = match usize::try_from(maxes[index]) {
-                    Ok(value) => value,
-                    Err(_) => return KESTREL_ERR_INVALID_ARG,
-                };
+                let close_token = thinking_close_tokens.ok_or(KESTREL_ERR_INVALID_ARG)?[index];
+                let max_tokens =
+                    usize::try_from(maxes[index]).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
                 Some(ThinkingBudget {
                     max_tokens,
                     close_token,
@@ -235,11 +265,34 @@ pub(super) unsafe extern "C" fn engine_generate(
             }
             _ => None,
         };
-        match parse_request(raw, session_id, thinking_budget) {
-            Ok(request) => requests.push(request),
-            Err(status) => return status,
-        }
+        requests.push(parse_request(raw, session_id, thinking_budget)?);
     }
+    Ok(requests)
+}
+
+pub(super) unsafe extern "C" fn engine_generate(
+    engine: *mut KestrelModelEngine,
+    args: *const KestrelModelBatchArgs,
+) -> KestrelStatus {
+    if engine.is_null() || args.is_null() {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    let raw_args = match read_model_batch_args(args) {
+        Ok(args) => args,
+        Err(status) => return status,
+    };
+    if raw_args.num_requests == 0 {
+        return KESTREL_OK;
+    }
+    if raw_args.requests.is_null() || raw_args.outputs.is_null() {
+        return KESTREL_ERR_INVALID_ARG;
+    }
+    let count = raw_args.num_requests as usize;
+    // SAFETY: the request array is non-null and all inputs are live for the batch.
+    let requests = match unsafe { parse_batch(&raw_args) } {
+        Ok(requests) => requests,
+        Err(status) => return status,
+    };
     // SAFETY: outputs array has num_requests entries.
     let output_ptrs: Vec<*mut KestrelModelOutput> = (0..count)
         .map(|index| unsafe { raw_args.outputs.add(index) })
@@ -249,7 +302,7 @@ pub(super) unsafe extern "C" fn engine_generate(
         let output = unsafe { &**ptr };
         if (output.struct_size as usize) < KESTREL_MODEL_OUTPUT_SIZE as usize
             || output.tokens.is_null()
-            || output.tokens_capacity < requests[index].max_new_tokens as u32
+            || (output.tokens_capacity as usize) < requests[index].max_new_tokens
         {
             return KESTREL_ERR_INVALID_ARG;
         }
@@ -258,25 +311,14 @@ pub(super) unsafe extern "C" fn engine_generate(
     let mut callback_state = raw_args.on_token.map(|callback| CallbackState {
         callback,
         user_data: raw_args.user_data,
-        panicked: false,
+        failed: false,
     });
     // SAFETY: engine pointer came from engine_create; keep the boxed handle alive.
     let handle = unsafe { &mut *engine.cast::<GlimmerModelEngineHandle>() };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut on_token = |index: usize, token: u32| {
             if let Some(state) = callback_state.as_mut() {
-                if state.panicked {
-                    return;
-                }
-                let callback = state.callback;
-                let user_data = state.user_data;
-                let call = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: callback/user_data are caller-provided for this call.
-                    unsafe { callback(user_data, index as u32, token) };
-                }));
-                if call.is_err() {
-                    state.panicked = true;
-                }
+                state.emit(index, token, count);
             }
         };
         if raw_args.on_token.is_some() {
@@ -287,29 +329,18 @@ pub(super) unsafe extern "C" fn engine_generate(
             handle.engine.generate_batch(&requests)
         }
     }));
-    if callback_state.as_ref().is_some_and(|state| state.panicked) {
+    if callback_state.as_ref().is_some_and(|state| state.failed) {
         return KESTREL_ERR_INTERNAL;
     }
     match result {
         Ok(Ok(outputs)) if outputs.len() == count => {
             for (index, (output, ptr)) in outputs.iter().zip(output_ptrs).enumerate() {
-                if output.tokens.len() > requests[index].max_new_tokens {
-                    return KESTREL_ERR_INTERNAL;
+                // SAFETY: this batch's output slots and token buffers were validated before generation.
+                if let Err(status) =
+                    unsafe { write_output(ptr, output, requests[index].max_new_tokens) }
+                {
+                    return status;
                 }
-                // SAFETY: ptr and tokens buffer validated above; tokens fit capacity.
-                let raw_output = unsafe { &mut *ptr };
-                if output.tokens.len() > raw_output.tokens_capacity as usize {
-                    return KESTREL_ERR_INTERNAL;
-                }
-                for (slot, &token) in output.tokens.iter().enumerate() {
-                    // SAFETY: write within caller allocation bounded above.
-                    unsafe { raw_output.tokens.add(slot).write(token) };
-                }
-                raw_output.tokens_len = output.tokens.len() as u32;
-                raw_output.finish_reason = match output.finish_reason {
-                    FinishReason::Length => KESTREL_MODEL_FINISH_LENGTH,
-                    FinishReason::StopToken => KESTREL_MODEL_FINISH_STOP_TOKEN,
-                };
             }
             KESTREL_OK
         }

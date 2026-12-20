@@ -40,7 +40,7 @@ struct GlimmerPluginHandle {
 }
 
 static MODEL_API: KestrelModelApi = KestrelModelApi {
-    struct_size: std::mem::size_of::<KestrelModelApi>() as u32,
+    struct_size: kestrel_model_abi::KESTREL_MODEL_API_SIZE,
     abi_major: KESTREL_MODEL_ABI_MAJOR,
     abi_minor: KESTREL_MODEL_ABI_MINOR,
     flags: 0,
@@ -83,7 +83,7 @@ pub unsafe extern "C" fn kestrel_model_plugin_query_v1(
         return KESTREL_ERR_INVALID_ARG;
     }
     let mut info = KestrelModelPluginInfo {
-        struct_size: std::mem::size_of::<KestrelModelPluginInfo>() as u32,
+        struct_size: kestrel_model_abi::KESTREL_MODEL_PLUGIN_INFO_SIZE,
         abi_major: KESTREL_MODEL_ABI_MAJOR,
         abi_minor: KESTREL_MODEL_ABI_MINOR,
         reserved0: 0,

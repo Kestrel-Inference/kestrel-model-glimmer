@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "Each integration binary uses a subset of the shared fixture"
+)]
 
 //! Independent naive host reference for the Muse-Glimmer vision tower,
 //! mirroring `modeling_muse_glimmer.py` formulas directly in f64/f32 Rust.

@@ -437,10 +437,7 @@ fn parse_sliding_window(map: &Map<String, Value>) -> Result<Option<usize>, Model
 fn parse_eos_token_ids(map: &Map<String, Value>) -> Result<Vec<u32>, ModelError> {
     match map.get("eos_token_id") {
         None | Some(Value::Null) => Ok(vec![DEFAULT_EOS_TOKEN_ID]),
-        Some(Value::Number(_)) => Ok(vec![parse_token_id_value(
-            map.get("eos_token_id").expect("number present"),
-            "eos_token_id",
-        )?]),
+        Some(value @ Value::Number(_)) => Ok(vec![parse_token_id_value(value, "eos_token_id")?]),
         Some(Value::Array(items)) => {
             if items.is_empty() {
                 return Err(ModelError::Config(

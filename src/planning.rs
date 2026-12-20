@@ -118,8 +118,8 @@ pub(crate) fn planned_weights(
     reader: &WeightReader,
     quant: GlimmerWeightQuant,
     elem_size: u64,
-) -> Result<u64, ModelError> {
-    planned_weight_bytes_with(config, quant, elem_size, |name| source_format(reader, name))
+) -> Result<(u64, u64), ModelError> {
+    weight_totals(config, quant, elem_size, |name| source_format(reader, name))
 }
 
 fn is_nvfp4_format(format: Option<LinearQuantFormat>) -> bool {
@@ -154,16 +154,31 @@ fn add_planned_bytes(total: &mut u64, bytes: u64) -> Result<(), ModelError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn planned_weight_bytes_with<F>(
     config: &GlimmerTextConfig,
     quant: GlimmerWeightQuant,
     elem_size: u64,
-    mut detect: F,
+    detect: F,
 ) -> Result<u64, ModelError>
 where
     F: FnMut(&str) -> Result<Option<LinearQuantFormat>, ModelError>,
 {
+    weight_totals(config, quant, elem_size, detect).map(|pair| pair.0)
+}
+
+fn weight_totals<F>(
+    config: &GlimmerTextConfig,
+    quant: GlimmerWeightQuant,
+    elem_size: u64,
+    mut detect: F,
+) -> Result<(u64, u64), ModelError>
+where
+    F: FnMut(&str) -> Result<Option<LinearQuantFormat>, ModelError>,
+{
     let mut total = 0u64;
+    let mut mlp_total = 0u64;
+    let mut largest_mlp = 0u64;
     let hidden = config.hidden_size;
     let intermediate = config.intermediate_size;
     let vocab = config.vocab_size;
@@ -199,7 +214,6 @@ where
             ("self_attn.v_proj.weight", kv_dim, hidden),
             ("self_attn.o_proj.weight", hidden, q_dim),
             ("self_attn.gate_proj.weight", q_dim, hidden),
-            ("mlp.down_proj.weight", hidden, intermediate),
         ] {
             let name = format!("{base}.{suffix}");
             add_planned_bytes(
@@ -207,6 +221,18 @@ where
                 planned_matrix_bytes(&mut detect, &name, rows, cols, quant, elem_size)?,
             )?;
         }
+        let before_mlp = total;
+        add_planned_bytes(
+            &mut total,
+            planned_matrix_bytes(
+                &mut detect,
+                &format!("{base}.mlp.down_proj.weight"),
+                hidden,
+                intermediate,
+                quant,
+                elem_size,
+            )?,
+        )?;
         let gate_name = format!("{base}.mlp.gate_proj.weight");
         let up_name = format!("{base}.mlp.up_proj.weight");
         let gate_nvfp4 = is_nvfp4_format(detect(&gate_name)?);
@@ -220,8 +246,11 @@ where
             policy_matrix_bytes(fused_rows, hidden, quant, elem_size)?
         };
         add_planned_bytes(&mut total, fused_bytes)?;
+        let layer_mlp = total - before_mlp;
+        mlp_total += layer_mlp;
+        largest_mlp = largest_mlp.max(layer_mlp);
     }
-    Ok(total)
+    Ok((total, mlp_total - largest_mlp))
 }
 
 /// Bytes of all per-sequence sliding KV rings across sliding layers.

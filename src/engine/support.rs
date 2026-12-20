@@ -50,7 +50,10 @@ pub(super) fn build_block_table_into(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
+)]
 pub(super) fn accept_sampled<F>(
     request_index: usize,
     request: &GenerateRequest,
