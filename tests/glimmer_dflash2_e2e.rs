@@ -60,8 +60,16 @@ fn streamed_feed_forward_matches_resident_prefill_and_decode() {
         plugin_path: plugin,
         device_index: 0,
     };
-    let mut streamed =
-        GlimmerEngine::load_stages_with_streaming(&[stage], dir.path(), config, true).unwrap();
+    let mut streamed = GlimmerEngine::load_stages_with_placement(
+        &[stage],
+        dir.path(),
+        config,
+        kestrel_model_glimmer::engine::MlpPolicy {
+            force_stream: true,
+            host_bytes: 0,
+        },
+    )
+    .unwrap();
     let requests = [greedy_request(&PROMPT, 10)];
     assert_eq!(
         resident.generate_batch(&requests).unwrap(),
@@ -112,6 +120,10 @@ fn greedy_dflash2_matches_baseline_with_taps_and_stats() {
     assert_eq!(spec.decode_graph_replays(), 0);
     let (base_stream, base_traces) = per_request_traces(&mut baseline, &requests);
     let (spec_stream, spec_traces) = per_request_traces(&mut spec, &requests);
+    let before = spec.spec_stats().draft_proposed;
+    spec.generate_batch(&[greedy_request(&PROMPT, 2)])
+        .expect("single remaining token");
+    assert_eq!(spec.spec_stats().draft_proposed - before, 1);
     assert_eq!(spec_stream, base_stream);
     assert_eq!(spec_traces, base_traces);
 }
@@ -162,6 +174,59 @@ fn draft_config_option_validation_and_sidecar_auto_discovery() {
     };
     assert!(error.to_string().contains("hidden_size"), "{error}");
 }
+#[test]
+fn accepted_stop_discards_later_candidates_and_resumes_before_stop() {
+    let plugin = require_plugin_path();
+    let model_dir = model_fixture();
+    let config = synthetic_config();
+    let weights = synthetic_raw_weights(&config, WEIGHT_SEED);
+    let naive = NaiveModel::from_raw_weights(&config, &weights);
+    // The anchor differs from both matching proposals, so the first proposal stops the block.
+    let prompt = [85];
+    let expected = naive.greedy(&prompt, 3);
+    assert_ne!(expected[0], expected[1]);
+    assert_eq!(expected[1], expected[2]);
+    let stop = expected[1];
+    let (mask_token, norm_weight) = crafted_norm_weight(&weights, stop);
+    let draft_dir = TempDir::new("kestrel-glimmer-dflash2-stop");
+    write_crafted_draft_sidecar(
+        draft_dir.path(),
+        &synthetic_config_value(),
+        4,
+        mask_token,
+        &norm_weight,
+    );
+    let mut spec = GlimmerEngine::load(
+        &plugin,
+        model_dir.path(),
+        engine_config(Some(draft_dir.path().to_path_buf()), 2, Some(1024 * 1024)),
+    )
+    .expect("load crafted spec");
+    let request = GenerateRequest {
+        session_id: 42,
+        stop_tokens: vec![stop],
+        ..greedy_request(&prompt, 5)
+    };
+    let (out, traces) = per_request_traces(&mut spec, &[request]);
+    assert_eq!(out[0].finish_reason, FinishReason::StopToken);
+    assert_eq!(out[0].tokens, expected[..2]);
+    assert_eq!(traces[0], expected[..2]);
+    let stats = spec.spec_stats();
+    let next = [prompt[0], expected[0]];
+    let replay = GenerateRequest {
+        session_id: 42,
+        ..greedy_request(&next, 3)
+    };
+    let actual = spec.generate_batch(&[replay]).expect("resume before stop");
+    assert_eq!(actual[0].tokens, naive.greedy(&next, 3));
+    assert_eq!(spec.prefix_cache_stats().expect("cache stats").hits, 1);
+    assert!(spec.spec_stats().draft_rounds > stats.draft_rounds);
+    assert!(stats.draft_proposed >= 2, "{stats:?}");
+    assert_eq!(stats.draft_accepted, 1, "{stats:?}");
+    assert_eq!(stats.trimmed_tokens, stats.draft_proposed - 1);
+    assert_eq!(stats.delivered_tokens, 1);
+}
+
 #[test]
 fn crafted_all_accept_branch_matches_baseline_and_stops_at_max() {
     let plugin = require_plugin_path();
@@ -403,7 +468,7 @@ fn sampled_speculative_thinking_budget_forces_close_inside_verify() {
 }
 
 #[test]
-fn prefix_cache_session_hit_bypasses_speculative_and_matches_naive() {
+fn prefix_cache_resumes_only_matching_live_draft_state() {
     let plugin = require_plugin_path();
     let model_dir = model_fixture();
     let draft_dir = draft_fixture(model_dir.path());
@@ -444,9 +509,32 @@ fn prefix_cache_session_hit_bypasses_speculative_and_matches_naive() {
     let expected2 = naive.greedy(&prompt2, 3);
     assert_eq!(out2[0].tokens, expected2, "turn2 prefix-hit output");
     let stats_after_turn2 = spec.spec_stats();
+    assert!(
+        stats_after_turn2.draft_rounds > stats_after_turn1.draft_rounds,
+        "matching session should keep drafting"
+    );
+    let other = GenerateRequest {
+        session_id: 99,
+        ..greedy_request(&prompt1, 4)
+    };
+    spec.generate_batch(&[other])
+        .expect("replace live ring with another session");
+    let before = spec.spec_stats();
+    let mut prompt3 = prompt2;
+    prompt3.extend_from_slice(&expected2);
+    prompt3.push(13);
+    let next = GenerateRequest {
+        session_id: 42,
+        ..greedy_request(&prompt3, 3)
+    };
+    let out3 = spec
+        .generate_batch(&[next])
+        .expect("return to older session");
+    assert_eq!(out3[0].tokens, naive.greedy(&prompt3, 3));
     assert_eq!(
-        stats_after_turn2, stats_after_turn1,
-        "prefix-hit request must bypass speculative drafting"
+        spec.spec_stats(),
+        before,
+        "must not reuse unrelated draft state"
     );
     let prefix_stats2 = spec.prefix_cache_stats().expect("prefix stats");
     assert!(prefix_stats2.hits >= 1, "{prefix_stats2:?}");
@@ -470,15 +558,17 @@ fn forward_all_logits_and_taps_match_prefix_reference() {
         &context,
         &stream,
         model_config,
-        &reader,
-        KESTREL_DTYPE_F32,
-        64,
-        4,
-        64,
-        2,
-        DEFAULT_PREFILL_CHUNK_TOKENS,
-        GlimmerWeightQuant::Dense,
-        GlimmerKvQuant::None,
+        kestrel_model_glimmer::model::WeightSource::Resident(&reader),
+        kestrel_model_glimmer::model::GlimmerLoadConfig {
+            compute_dtype: KESTREL_DTYPE_F32,
+            max_context: 64,
+            block_size: 4,
+            num_kv_blocks: 64,
+            max_sequences: 2,
+            prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK_TOKENS,
+            quant: GlimmerWeightQuant::Dense,
+            kv_quant: GlimmerKvQuant::None,
+        },
     )
     .expect("load model");
     model
@@ -516,6 +606,14 @@ fn forward_all_logits_and_taps_match_prefix_reference() {
     context
         .copy_d2h(&stream, verify_buffer, 0, &mut bytes)
         .expect("copy verify logits");
+    let mut last = vec![0u8; output.vocab_size * 4];
+    context
+        .copy_d2h(&stream, model.logits_buffer(), 0, &mut last)
+        .expect("persistent last row");
+    assert!(
+        last == bytes[bytes.len() - last.len()..],
+        "the prefix must retain the entire final vocabulary row"
+    );
     let logits = decode_to_f32(&bytes, KESTREL_DTYPE_F32).expect("decode logits");
     let mut max_diff = 0.0f32;
     for row in 0..tokens.len() {
@@ -648,5 +746,29 @@ fn f16_compute_and_quantized_kv_speculative_match_baseline() {
             "quantized KV {kv_quant:?} speculative parity"
         );
         assert!(spec_quant.spec_stats().draft_rounds > 0);
+    }
+}
+
+#[test]
+fn greedy_lookup_matches_replay_across_rejections_and_stops() {
+    let plugin = require_plugin_path();
+    let dir = model_fixture();
+    let config = engine_config(None, 8, Some(0));
+    let mut base = GlimmerEngine::load(&plugin, dir.path(), config.clone()).unwrap();
+    let mut lookup = GlimmerEngine::load(&plugin, dir.path(), config).unwrap();
+    assert!(lookup.enable_prompt_lookup(8).is_err());
+    lookup.enable_prompt_lookup(7).unwrap();
+    let first = base.generate_batch(&[greedy_request(&PROMPT, 10)]).unwrap();
+    let mut prompt = PROMPT.to_vec();
+    prompt.extend_from_slice(&first[0].tokens[..6]);
+    prompt.extend_from_slice(&PROMPT);
+    let mut req = greedy_request(&prompt, 14);
+    for stop in [None, first[0].tokens.first().copied()] {
+        req.stop_tokens = stop.into_iter().collect();
+        let batch = std::slice::from_ref(&req);
+        assert_eq!(
+            base.generate_batch(batch).unwrap(),
+            lookup.generate_batch(batch).unwrap()
+        );
     }
 }

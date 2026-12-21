@@ -50,31 +50,38 @@ pub(super) fn build_block_table_into(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-)]
-pub(super) fn accept_sampled<F>(
+pub(super) struct TokenStream<'a, F> {
+    pub request: &'a GenerateRequest,
+    pub thinking: ThinkingState,
+    pub tokens: Vec<u32>,
     request_index: usize,
-    request: &GenerateRequest,
-    sampled: u32,
-    output: &mut Vec<u32>,
-    thinking: &mut ThinkingState,
-    pending: &mut Option<u32>,
-    finish: &mut Option<FinishReason>,
-    on_token: &mut F,
-) where
-    F: FnMut(usize, u32),
-{
-    let token = thinking.constrain_next(request.thinking_budget, sampled);
-    thinking.observe(request.thinking_budget, token);
-    on_token(request_index, token);
-    output.push(token);
-    if request.stop_tokens.contains(&token) {
-        *finish = Some(FinishReason::StopToken);
-    } else if output.len() >= request.max_new_tokens {
-        *finish = Some(FinishReason::Length);
-    } else {
-        *pending = Some(token);
+    on_token: &'a mut F,
+}
+impl<'a, F: FnMut(usize, u32)> TokenStream<'a, F> {
+    pub fn new(request_index: usize, request: &'a GenerateRequest, on_token: &'a mut F) -> Self {
+        Self {
+            request,
+            thinking: ThinkingState::new(request.thinking_budget),
+            tokens: Vec::new(),
+            request_index,
+            on_token,
+        }
+    }
+    pub fn accept(&mut self, sampled: u32) -> std::ops::ControlFlow<FinishReason, u32> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let request = self.request;
+        let token = self
+            .thinking
+            .constrain_next(request.thinking_budget, sampled);
+        self.thinking.observe(request.thinking_budget, token);
+        (self.on_token)(self.request_index, token);
+        self.tokens.push(token);
+        if request.stop_tokens.contains(&token) {
+            Break(FinishReason::StopToken)
+        } else if self.tokens.len() >= request.max_new_tokens {
+            Break(FinishReason::Length)
+        } else {
+            Continue(token)
+        }
     }
 }

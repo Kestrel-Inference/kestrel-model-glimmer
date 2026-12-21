@@ -369,3 +369,17 @@ fn workspace_growth_invalidates_captured_decode_graphs() {
         assert_eq!(after_second, (0, 0));
     }
 }
+
+#[test]
+fn unmatched_lookup_reuses_single_token_graph() {
+    let plugin = require_plugin_path();
+    let (dir, naive) = dense_fixture(WEIGHT_SEED);
+    let mut engine = load_engine(&plugin, dir.path(), GlimmerKvQuant::None, 512);
+    // One candidate is below the minimum suffix continuation length.
+    engine.enable_prompt_lookup(1).unwrap();
+    let output = engine
+        .generate_batch(&[greedy_request(&PROMPT, 6)])
+        .unwrap();
+    assert_greedy_matches_naive("lookup", &output, &naive, &[(&PROMPT, 6)]);
+    assert_graph_progress("lookup", &engine, (0, 0), expected_graph_support());
+}

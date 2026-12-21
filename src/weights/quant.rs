@@ -5,9 +5,8 @@
 use kestrel_backend::{PreparedWeight, WeightView};
 use kestrel_backend_abi::{KESTREL_DTYPE_FP8_E4M3, KESTREL_DTYPE_UINT8, KESTREL_ERR_UNSUPPORTED};
 use kestrel_weights::{
-    LinearQuantFormat, LinearQuantKeys, Nvfp4Part, dequantize_nvfp4_canonical_f32,
-    detect_linear_quant, linear_effective_global_scale, nvfp4_concat_rows,
-    nvfp4_scales_with_global,
+    LinearQuantFormat, LinearQuantKeys, dequantize_nvfp4_canonical_f32, detect_linear_quant,
+    linear_effective_global_scale, nvfp4_scales_with_global,
 };
 
 use super::{MatrixPreparer, TensorSpec};
@@ -15,23 +14,74 @@ use crate::ModelError;
 use kestrel_models::error::{backend_error, weight_error};
 
 mod fp8;
+mod packed;
+pub(super) use packed::PackedMatrix;
+mod mxfp8;
+
+/// Decode to the same dense geometry used by vision_weight_bytes_estimate.
+pub(crate) fn read_vision_quant(
+    ctx: &kestrel_backend::Context,
+    reader: &kestrel_weights::WeightReader,
+    compute_dtype: u32,
+    name: &str,
+    shape: &[u64],
+) -> Result<Option<Vec<f32>>, ModelError> {
+    let preparer = MatrixPreparer {
+        ctx,
+        reader,
+        compute_dtype,
+        quant: super::GlimmerWeightQuant::Dense,
+    };
+    let Some(keys) = detect_source(reader, name)? else {
+        return Ok(None);
+    };
+    if keys.format == LinearQuantFormat::Dense {
+        return Ok(None);
+    }
+    let prefix = name.strip_suffix(".weight").unwrap_or(name);
+    for suffix in [
+        ".weight_packed",
+        ".weight_scale",
+        ".weight_scale_2",
+        ".weight_global_scale",
+        ".qscale_weight",
+        ".weight_scale_inv",
+    ] {
+        let key = format!("{prefix}{suffix}");
+        if key != keys.codes_key
+            && key != keys.scales_key
+            && Some(&key) != keys.global_key.as_ref()
+            && reader.has_tensor(&key)
+        {
+            return Err(quant_error(format!(
+                "unexpected quantized vision companion '{key}'"
+            )));
+        }
+    }
+    if keys.format == LinearQuantFormat::Fp8Block
+        && reader.dtype(&keys.scales_key).map_err(weight_error)? == KESTREL_DTYPE_UINT8
+    {
+        return mxfp8::read(reader, &keys, shape).map(Some);
+    }
+    load_quant_values_f32(&preparer, name, shape, &keys).map(Some)
+}
 
 fn quant_error(message: impl Into<String>) -> ModelError {
     ModelError::Weights(message.into())
 }
 
-fn detect_source(
-    preparer: &MatrixPreparer<'_>,
+pub(crate) fn detect_source(
+    reader: &kestrel_weights::WeightReader,
     name: &str,
 ) -> Result<Option<LinearQuantKeys>, ModelError> {
-    if preparer.reader.is_gguf() {
+    if reader.is_gguf() {
         return Ok(None);
     }
     let prefix = name.strip_suffix(".weight").unwrap_or(name);
     detect_linear_quant(
         prefix,
-        |key| preparer.reader.has_tensor(key),
-        |key| preparer.reader.dtype(key).ok(),
+        |key| reader.has_tensor(key),
+        |key| reader.dtype(key).ok(),
     )
     .map_err(|error| quant_error(format!("quant detection for '{name}': {error}")))
 }
@@ -175,7 +225,7 @@ fn fused_gate_up_spec(
         return Ok(None);
     };
     let name = format!("{prefix}gate_up_proj.weight");
-    if detect_source(preparer, &name)?.is_none() {
+    if detect_source(preparer.reader, &name)?.is_none() {
         return Ok(None);
     }
     if gate.shape.len() != 2 || gate.shape != up.shape {
@@ -198,17 +248,15 @@ impl MatrixPreparer<'_> {
         &self,
         spec: &TensorSpec,
     ) -> Result<Option<PreparedWeight>, ModelError> {
-        let Some(keys) = detect_source(self, &spec.name)? else {
+        let Some(keys) = detect_source(self.reader, &spec.name)? else {
             return Ok(None);
         };
         match keys.format {
             LinearQuantFormat::Dense => Ok(None),
             LinearQuantFormat::Nvfp4Ct | LinearQuantFormat::Nvfp4ModelOpt => {
-                let (codes, scales_e4m3, global) =
-                    read_nvfp4_parts(self, &spec.name, &spec.shape, &keys)?;
-                let canonical = nvfp4_scales_with_global(&scales_e4m3, global)
-                    .map_err(|error| ModelError::Weights(format!("{}: {error}", spec.name)))?;
-                prepare_nvfp4(self.ctx, &spec.name, &spec.shape, &codes, &canonical).map(Some)
+                PackedMatrix::read(self, spec, &keys)?
+                    .upload(self.ctx)
+                    .map(Some)
             }
             LinearQuantFormat::Fp8Block => fp8::prepare_matrix(self, spec, &keys).map(Some),
         }
@@ -222,8 +270,8 @@ impl MatrixPreparer<'_> {
         gate: &TensorSpec,
         up: &TensorSpec,
     ) -> Result<Option<PreparedWeight>, ModelError> {
-        let gate_keys = detect_source(self, &gate.name)?;
-        let up_keys = detect_source(self, &up.name)?;
+        let gate_keys = detect_source(self.reader, &gate.name)?;
+        let up_keys = detect_source(self.reader, &up.name)?;
         if gate_keys.is_none()
             && up_keys.is_none()
             && let Some(fused) = fused_gate_up_spec(self, gate, up)?
@@ -241,33 +289,9 @@ impl MatrixPreparer<'_> {
             .zip(up_keys.as_ref())
             .filter(|(gate, up)| gate.is_nvfp4() && up.is_nvfp4())
         {
-            let (g_codes, g_scales, g_global) =
-                read_nvfp4_parts(self, &gate.name, &gate.shape, gate_keys)?;
-            let (u_codes, u_scales, u_global) =
-                read_nvfp4_parts(self, &up.name, &up.shape, up_keys)?;
-            let parts = [
-                Nvfp4Part {
-                    codes: &g_codes,
-                    scales_e4m3: &g_scales,
-                    effective_global_scale: g_global,
-                },
-                Nvfp4Part {
-                    codes: &u_codes,
-                    scales_e4m3: &u_scales,
-                    effective_global_scale: u_global,
-                },
-            ];
-            let (codes, scales) = nvfp4_concat_rows(
-                &parts,
-                usize::try_from(gate.shape[0])
-                    .map_err(|_| ModelError::Weights("tensor dimension exceeds usize".into()))?,
-                usize::try_from(gate.shape[1])
-                    .map_err(|_| ModelError::Weights("tensor dimension exceeds usize".into()))?,
-            )
-            .map_err(|error| ModelError::Weights(format!("{}+{}: {error}", gate.name, up.name)))?;
-            let shape = vec![gate.shape[0] * 2, gate.shape[1]];
-            let label = format!("{}+{}", gate.name, up.name);
-            prepare_nvfp4(self.ctx, &label, &shape, &codes, &scales).map(Some)
+            PackedMatrix::fuse(self, gate, gate_keys, up, up_keys)?
+                .upload(self.ctx)
+                .map(Some)
         } else if let (Some(gate_quant), Some(up_quant)) = (&gate_keys, &up_keys)
             && gate_quant.format == LinearQuantFormat::Fp8Block
             && up_quant.format == LinearQuantFormat::Fp8Block

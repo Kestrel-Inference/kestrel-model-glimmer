@@ -3,7 +3,6 @@
 //! Loaded Muse-Glimmer text model, forward input validation and logits API.
 
 use kestrel_backend::{BackendError, Buffer, Context, Stream};
-use kestrel_dflash2::DraftTaps;
 use kestrel_model_glimmer_ext::GlimmerOps;
 use kestrel_models::ModelError;
 use kestrel_models::device;
@@ -11,16 +10,18 @@ use kestrel_models::validate::compute_elem_size;
 use kestrel_weights::WeightReader;
 
 use crate::config::GlimmerConfig;
-use crate::forward::{MediaScatterDevice, Workspace, ensure_workspace, run_forward_prepared};
+use crate::forward::{
+    ForwardEnv, MediaScatterDevice, Workspace, ensure_workspace, run_forward_prepared,
+};
 use crate::inputs::{PreparedInputs, copy_prepared_inputs, ensure_inputs, inputs_would_grow};
 use crate::kv_layout::{SlidingKvLayout, build_sliding_batch_metadata, sliding_kv_layout};
 use crate::kv_quant::GlimmerKvQuant;
-use crate::taps::validate_tap_layers;
 use crate::vision::{VisionRuntime, load_vision_runtime};
 use crate::weights::{GlimmerWeightQuant, GlimmerWeights, LoadSettings, load_weights};
 
 #[path = "model/validate.rs"]
 mod validate;
+mod verification;
 use validate::{validate_forward_input, validate_media_scatter_input};
 
 /// Packed forward input for one Muse-Glimmer text-model call.
@@ -79,6 +80,7 @@ pub(crate) struct GlimmerForwardGeometry {
 }
 
 pub struct GlimmerModel {
+    pub(crate) stages: Option<crate::engine::profile::Stages>,
     pub(crate) config: GlimmerConfig,
     pub(crate) compute_dtype: u32,
     pub(crate) elem_size: u64,
@@ -91,6 +93,7 @@ pub struct GlimmerModel {
     pub(crate) ops: Option<GlimmerOps>,
     pub(crate) weights: GlimmerWeights,
     pub(crate) vision: Option<VisionRuntime>,
+    vision_ops: Option<kestrel_vision_ext::VisionOps>,
     pub(crate) workspace: Option<Workspace>,
     pub(crate) inputs: Option<PreparedInputs>,
     pub(crate) workspace_generation: u64,
@@ -121,7 +124,28 @@ pub(crate) fn resolve_kv_extension(
     }
 }
 
-pub(crate) struct ModelLoad {
+/// Only uncached streaming layers retain a reader across forward passes.
+/// The resident prefix stays on device. The remaining layers can share
+/// a bounded host budget for canonical NVFP4 data.
+pub enum WeightSource<'a> {
+    Resident(&'a WeightReader),
+    StreamMlp {
+        reader: std::sync::Arc<WeightReader>,
+        resident_layers: usize,
+        host_bytes: u64,
+    },
+}
+
+impl WeightSource<'_> {
+    pub(crate) fn reader(&self) -> &WeightReader {
+        match self {
+            Self::Resident(reader) => reader,
+            Self::StreamMlp { reader, .. } => reader,
+        }
+    }
+}
+
+pub struct GlimmerLoadConfig {
     pub compute_dtype: u32,
     pub max_context: usize,
     pub block_size: usize,
@@ -130,55 +154,29 @@ pub(crate) struct ModelLoad {
     pub prefill_chunk_tokens: usize,
     pub quant: GlimmerWeightQuant,
     pub kv_quant: GlimmerKvQuant,
-    pub stream_from: Option<std::sync::Arc<WeightReader>>,
 }
 
 impl GlimmerModel {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
     pub fn load(
         ctx: &Context,
         stream: &Stream,
         config: GlimmerConfig,
-        reader: &WeightReader,
-        compute_dtype: u32,
-        max_context: usize,
-        block_size: usize,
-        num_kv_blocks: usize,
-        max_sequences: usize,
-        prefill_chunk_tokens: usize,
-        quant: GlimmerWeightQuant,
-        kv_quant: GlimmerKvQuant,
+        source: WeightSource<'_>,
+        load: GlimmerLoadConfig,
     ) -> Result<Self, ModelError> {
-        Self::load_planned(
-            ctx,
-            stream,
-            config,
-            reader,
-            ModelLoad {
-                compute_dtype,
-                max_context,
-                block_size,
-                num_kv_blocks,
-                max_sequences,
-                prefill_chunk_tokens,
-                quant,
-                kv_quant,
-                stream_from: None,
-            },
-        )
+        Self::load_planned(ctx, stream, config, source, load, (None, false))
     }
 
     pub(crate) fn load_planned(
         ctx: &Context,
         stream: &Stream,
         config: GlimmerConfig,
-        reader: &WeightReader,
-        load: ModelLoad,
+        source: WeightSource<'_>,
+        load: GlimmerLoadConfig,
+        (embedding_budget, text_only): (Option<u64>, bool),
     ) -> Result<Self, ModelError> {
-        let ModelLoad {
+        let reader = source.reader();
+        let GlimmerLoadConfig {
             compute_dtype,
             max_context,
             block_size,
@@ -187,7 +185,6 @@ impl GlimmerModel {
             prefill_chunk_tokens,
             quant,
             kv_quant,
-            stream_from,
         } = load;
         if max_context == 0 {
             return Err(ModelError::InvalidInput(
@@ -241,11 +238,16 @@ impl GlimmerModel {
             quant,
             kv_quant,
         };
-        let weights = load_weights(ctx, stream, reader, &settings, stream_from.as_ref())?;
-        let vision = load_vision_runtime(ctx, stream, reader, &config, compute_dtype, elem_size)?;
+        let weights = load_weights(ctx, stream, &source, &settings, embedding_budget)?;
+        let vision = if text_only {
+            None
+        } else {
+            load_vision_runtime(ctx, stream, reader, &config, compute_dtype, elem_size)?
+        };
         let vocab = config.text.vocab_size as u64;
         let logits = device::alloc_shape(ctx, &[1, vocab], elem_size)?;
         Ok(Self {
+            stages: None,
             config,
             compute_dtype,
             elem_size,
@@ -257,6 +259,7 @@ impl GlimmerModel {
             kv_quant,
             ops,
             weights,
+            vision_ops: vision.as_ref().and_then(|v| v.ops),
             vision,
             workspace: None,
             inputs: None,
@@ -292,102 +295,14 @@ impl GlimmerModel {
         self.vision.as_ref()
     }
 
-    /// Enables DFlash2 draft support: validates and stores target tap layers
-    /// (direct 0-based post-FFN residual layers) and allocates the dedicated
-    /// all-rows verify logits buffers `[block_size + 1, vocab]`.
-    pub fn enable_draft_support(
-        &mut self,
-        ctx: &Context,
-        block_size: usize,
-        tap_layers: &[usize],
-    ) -> Result<(), ModelError> {
-        validate_tap_layers(tap_layers, self.config.text.num_hidden_layers)?;
-        if block_size == 0 {
-            return Err(ModelError::Config(
-                "dflash2 block_size must be positive for draft support".to_string(),
-            ));
-        }
-        let capacity = block_size
-            .checked_add(1)
-            .ok_or_else(|| ModelError::Config("dflash2 verify capacity overflows".to_string()))?;
-        let rows = u64::try_from(capacity)
-            .map_err(|_| ModelError::Config("dflash2 verify capacity exceeds u64".to_string()))?;
-        let vocab = u64::try_from(self.config.text.vocab_size)
-            .map_err(|_| ModelError::Config("vocab_size exceeds u64".to_string()))?;
-        let raw = device::alloc_shape(ctx, &[rows, vocab], self.elem_size)?;
-        let logits = device::alloc_shape(ctx, &[rows, vocab], self.elem_size)?;
-        self.verify_logit_raw = Some(raw);
-        self.verify_logits = Some(logits);
-        self.verify_capacity = capacity;
-        self.tap_layers = Some(tap_layers.to_vec());
-        self.workspace_generation = self.workspace_generation.wrapping_add(1);
-        self.pending_forward = None;
-        self.workspace = None;
-        Ok(())
-    }
-
-    pub fn tap_layers(&self) -> Option<&[usize]> {
-        self.tap_layers.as_deref()
-    }
-
-    /// Returns the tap buffer populated by the most recent forward pass.
-    /// Valid prefix is `[num_taps, rows, hidden]` in the compute dtype.
-    pub fn last_taps(&self) -> Option<DraftTaps<'_>> {
-        let tap_layers = self.tap_layers.as_ref()?;
-        let workspace = self.workspace.as_ref()?;
-        let taps = workspace.taps.as_ref()?;
-        if taps.rows == 0 || taps.layers != *tap_layers {
-            return None;
-        }
-        Some(DraftTaps {
-            buffer: &taps.buffer,
-            dtype: self.compute_dtype,
-            num_taps: taps.layers.len(),
-            rows: taps.rows,
-            hidden: self.config.text.hidden_size,
-            layers: &taps.layers,
-        })
-    }
-
-    /// Dedicated verify all-rows logits buffer, allocated only when draft
-    /// support is enabled.
-    pub fn verify_logits_buffer(&self) -> Option<&Buffer> {
-        self.verify_logits.as_ref()
-    }
-
-    pub fn verify_logit_capacity(&self) -> usize {
-        self.verify_capacity
-    }
-
-    /// Copies the last row of the verify all-rows logits buffer into the
-    /// persistent single-row logits buffer (for prefix snapshot reuse).
-    pub(crate) fn publish_verify_last_logits(
-        &self,
-        ctx: &Context,
-        stream: &Stream,
-        rows: usize,
-    ) -> Result<(), ModelError> {
-        if rows == 0 || rows > self.verify_capacity {
-            return Err(ModelError::InvalidInput(format!(
-                "verify logits rows {rows} are outside capacity {}",
-                self.verify_capacity
-            )));
-        }
-        let verify = self.verify_logits.as_ref().ok_or_else(|| {
-            ModelError::Backend("verify logits buffer is not allocated".to_string())
-        })?;
-        let row_bytes = device::checked_mul(
-            self.config.text.hidden_size as u64,
-            self.elem_size,
-            "logits row bytes",
-        )?;
-        let src_offset = device::checked_mul(
-            (rows - 1) as u64,
-            row_bytes,
-            "verify logits last row offset",
-        )?;
-        ctx.copy_d2d(stream, &self.logits, 0, verify, src_offset, row_bytes)
-            .map_err(kestrel_models::error::backend_error)
+    /// Host payload bytes retained for embeddings and streamed MLPs, excluding device weights.
+    pub fn cached_weight_bytes(&self) -> u64 {
+        self.weights
+            .layers
+            .iter()
+            .map(|layer| layer.mlp.cached_bytes())
+            .sum::<u64>()
+            + self.weights.embed.cached_bytes()
     }
 
     /// Total bytes allocated for per-layer KV caches (full-attention pools plus
@@ -428,7 +343,8 @@ impl GlimmerModel {
 
     /// Runs the full text model for all input tokens and writes capped logits
     /// for every row into [`Self::verify_logits_buffer`] (`[tokens, vocab]` in
-    /// the compute dtype). Requires draft support to be enabled at load.
+    /// the compute dtype). Publish its final row for prefix snapshots.
+    /// Requires verification buffers to be allocated before generation.
     pub fn forward_all_logits(
         &mut self,
         ctx: &Context,
@@ -440,19 +356,20 @@ impl GlimmerModel {
             || self.verify_logit_raw.is_none()
         {
             return Err(ModelError::Unsupported(
-                "DFlash2 draft support is not enabled for all-rows verify logits".to_string(),
+                "all-rows verify logits are not enabled".to_string(),
             ));
         }
         self.prepare_forward_step_with_logits(ctx, stream, input, true)?;
         let output = self.compute_forward_last_logits(ctx, stream)?;
         self.finish_forward_step()?;
+        self.publish_verify_last_logits(ctx, stream, output.rows)?;
         Ok(output)
     }
 
     /// Runs the full text model for one chunk with optional vision embedding
     /// scatter after the centered embedding norm (matching the official
     /// multimodal masked-scatter position). Media scatter requires the vision
-    /// tower and `kestrel.vision.ops` extension; `media = None` keeps the
+    /// projection and `kestrel.vision.ops` extension; `media = None` keeps the
     /// text-only path unchanged.
     pub fn forward_last_logits_with_media(
         &mut self,
@@ -567,16 +484,7 @@ impl GlimmerModel {
         allow_image_tokens: bool,
     ) -> Result<(), ModelError> {
         self.pending_forward = None;
-        validate_forward_input(
-            &self.config,
-            input,
-            self.max_context,
-            self.block_size,
-            self.num_kv_blocks,
-            self.max_sequences,
-            self.sliding.as_ref(),
-            allow_image_tokens,
-        )?;
+        validate_forward_input(self, input, allow_image_tokens)?;
         let tokens = input.token_ids.len();
         let num_seqs = input.seq_lens.len();
         let max_blocks_per_seq = input.max_blocks_per_seq;
@@ -648,6 +556,7 @@ impl GlimmerModel {
         if workspace_grows || inputs_grow {
             *workspace_generation = workspace_generation.wrapping_add(1);
         }
+        let transfer = self.stages.as_ref().map(|_| std::time::Instant::now());
         copy_prepared_inputs(
             prepared_inputs,
             ctx,
@@ -655,6 +564,24 @@ impl GlimmerModel {
             input,
             sliding_metadata.as_ref(),
         )?;
+        self.weights.embed.stage(
+            ctx,
+            stream,
+            self.compute_dtype,
+            input.token_ids,
+            &workspace.hidden_b,
+        )?;
+        if let (Some(stats), Some(start)) = (&self.stages, transfer) {
+            stream
+                .sync()
+                .map_err(kestrel_models::error::backend_error)?;
+            stats.add(
+                crate::engine::profile::phase(is_decode, all_logits, tokens),
+                "input_staging",
+                tokens as u64,
+                start.elapsed(),
+            );
+        }
         *pending_forward = Some(GlimmerForwardGeometry {
             tokens,
             num_seqs,
@@ -665,9 +592,7 @@ impl GlimmerModel {
         Ok(())
     }
 
-    /// Runs the model using only the persistent input buffers and workspace
-    /// populated by [`Self::prepare_forward_step`]. Performs no allocations,
-    /// host copies, or stream synchronizations so it is safe inside capture.
+    /// Uses persistent buffers. Synchronized profiles run outside graph capture.
     pub(crate) fn compute_forward_last_logits(
         &mut self,
         ctx: &Context,
@@ -696,7 +621,7 @@ impl GlimmerModel {
             kv_quant,
             ops,
             weights,
-            vision,
+            vision_ops,
             workspace,
             inputs,
             logits,
@@ -714,9 +639,7 @@ impl GlimmerModel {
             .ok_or_else(|| ModelError::Backend("Muse-Glimmer inputs are missing".to_string()))?;
         let media_device = match media {
             Some(media) if media.rows > 0 => {
-                let vision_ops = vision
-                    .as_ref()
-                    .and_then(|runtime| runtime.ops)
+                let vision_ops = vision_ops
                     .ok_or_else(|| {
                         ModelError::Unsupported(
                             "kestrel.vision.ops extension is unavailable for Muse-Glimmer media scatter"
@@ -738,28 +661,25 @@ impl GlimmerModel {
             }
             _ => None,
         };
-        run_forward_prepared(
-            config,
-            *compute_dtype,
-            *elem_size,
-            *max_context,
-            *block_size,
-            *num_kv_blocks,
-            *sliding,
-            *kv_quant,
-            ops.as_ref().copied(),
-            weights,
-            logits,
-            verify_logits.as_ref(),
-            verify_logit_raw.as_ref(),
-            *verify_capacity,
-            media_device,
-            workspace,
+        let env = ForwardEnv {
+            stages: self.stages.as_ref(),
             ctx,
             stream,
-            inputs,
-            geometry,
-        )?;
+            config,
+            dtype: *compute_dtype,
+            elem_size: *elem_size,
+            max_context: *max_context,
+            block_size: *block_size,
+            num_kv_blocks: *num_kv_blocks,
+            sliding: *sliding,
+            kv_quant: *kv_quant,
+            ops: *ops,
+            logits,
+            verify_logits: verify_logits.as_ref(),
+            verify_logit_raw: verify_logit_raw.as_ref(),
+            verify_capacity: *verify_capacity,
+        };
+        run_forward_prepared(&env, weights, workspace, inputs, geometry, media_device)?;
         Ok(GlimmerForwardOutput {
             logits_dtype: *compute_dtype,
             rows: if geometry.all_logits {

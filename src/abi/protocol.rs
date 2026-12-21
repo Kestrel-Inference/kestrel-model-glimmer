@@ -12,21 +12,22 @@ use std::ptr::null_mut;
 
 use kestrel_model_abi::{
     KESTREL_ERR_BUFFER_TOO_SMALL, KESTREL_ERR_INTERNAL, KESTREL_ERR_INVALID_ARG, KESTREL_OK,
-    KestrelModelBuffer, KestrelModelBytes, KestrelModelChatArgs, KestrelModelChatOutput,
-    KestrelModelDetokenizeArgs, KestrelModelOutputParser, KestrelModelParserArgs,
-    KestrelModelParserOutput, KestrelModelParserPushArgs, KestrelModelPlugin, KestrelModelProtocol,
-    KestrelModelProtocolCreateArgs, KestrelModelTokenBuffer, KestrelModelTokenSpan,
-    KestrelModelTokenizeArgs, KestrelStatus,
+    KestrelModelBuffer, KestrelModelBytes, KestrelModelDetokenizeArgs, KestrelModelOutputParser,
+    KestrelModelParserArgs, KestrelModelParserOutput, KestrelModelParserPushArgs,
+    KestrelModelPlugin, KestrelModelProtocol, KestrelModelProtocolCreateArgs,
+    KestrelModelTokenBuffer, KestrelModelTokenSpan, KestrelModelTokenizeArgs, KestrelStatus,
 };
 use kestrel_model_protocol::{
-    ChatRenderMetadata, ModelProtocol, OutputParser, OutputParserOptions, ProtocolError,
-    ProtocolErrorKind,
+    ModelProtocol, OutputParser, OutputParserOptions, ProtocolError, ProtocolErrorKind,
 };
 use serde_json::Value;
 
 use crate::protocol::GlimmerProtocol;
 
-use super::helpers::{c_path, collect_chat_media, usize_to_u64, write_error_text};
+use super::helpers::{c_path, usize_to_u64, write_error_text};
+
+mod chat;
+pub(super) use chat::protocol_chat_render;
 
 #[repr(C)]
 struct ProtocolHandle {
@@ -155,21 +156,6 @@ fn validate_protocol_options(bytes: &KestrelModelBytes) -> Result<(), KestrelSta
         Ok(())
     } else {
         Err(KESTREL_ERR_INVALID_ARG)
-    }
-}
-
-fn parse_request_json(bytes: &KestrelModelBytes) -> Result<serde_json::Map<String, Value>, String> {
-    let slice = borrowed_bytes(bytes).map_err(|_| "request_json buffer is invalid".to_string())?;
-    if slice.is_empty() {
-        return Err("request_json must be a JSON object".to_string());
-    }
-    let text = std::str::from_utf8(slice)
-        .map_err(|error| format!("request_json is not valid UTF-8: {error}"))?;
-    let value: Value = serde_json::from_str(text)
-        .map_err(|error| format!("request_json is not valid JSON: {error}"))?;
-    match value {
-        Value::Object(map) => Ok(map),
-        _ => Err("request_json must be a JSON object".to_string()),
     }
 }
 
@@ -334,148 +320,6 @@ pub(super) unsafe extern "C" fn protocol_detokenize(
         Ok(Err(error)) => map_protocol_error(&error),
         Err(_) => KESTREL_ERR_INTERNAL,
     }
-}
-
-pub(super) unsafe extern "C" fn protocol_chat_render(
-    protocol: *mut KestrelModelProtocol,
-    args: *const KestrelModelChatArgs,
-    out: *mut KestrelModelChatOutput,
-) -> KestrelStatus {
-    if out.is_null() {
-        return KESTREL_ERR_INVALID_ARG;
-    }
-    if !output_struct_size_fits(out) {
-        return KESTREL_ERR_INVALID_ARG;
-    }
-    // SAFETY: out is non-null and covers at least KestrelModelChatOutput.
-    let output = unsafe { &mut *out };
-    output.tokens.length = 0;
-    output.metadata_json.length = 0;
-    output.error_text.length = 0;
-    if protocol.is_null() {
-        return KESTREL_ERR_INVALID_ARG;
-    }
-    let args = match read_struct(args) {
-        Ok(args) => args,
-        Err(status) => {
-            // SAFETY: output.error_text is a valid caller-provided buffer.
-            unsafe { write_optional_error_text(&mut output.error_text, "invalid chat args") };
-            return status;
-        }
-    };
-    if args.flags != 0 {
-        // SAFETY: output.error_text is a valid caller-provided buffer.
-        unsafe { write_optional_error_text(&mut output.error_text, "chat flags must be 0") };
-        return KESTREL_ERR_INVALID_ARG;
-    }
-    let media = match collect_chat_media(args.media, args.media_count) {
-        Ok(media) => media,
-        Err(message) => {
-            // SAFETY: output.error_text is a valid caller-provided buffer.
-            unsafe { write_optional_error_text(&mut output.error_text, &message) };
-            return KESTREL_ERR_INVALID_ARG;
-        }
-    };
-    let request = match parse_request_json(&args.request_json) {
-        Ok(request) => request,
-        Err(message) => {
-            // SAFETY: output.error_text is a valid caller-provided buffer.
-            unsafe { write_optional_error_text(&mut output.error_text, &message) };
-            return KESTREL_ERR_INVALID_ARG;
-        }
-    };
-    // SAFETY: protocol handle is live for this call.
-    let handle = unsafe { &*protocol.cast::<ProtocolHandle>() };
-    let rendered = catch_unwind(AssertUnwindSafe(|| {
-        handle.protocol.chat_render_with_media(&request, &media)
-    }));
-    let rendered = match rendered {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
-            // SAFETY: output.error_text is a valid caller-provided buffer.
-            unsafe { write_optional_error_text(&mut output.error_text, &error.message) };
-            return map_protocol_error(&error);
-        }
-        Err(_) => {
-            // SAFETY: output.error_text is a valid caller-provided buffer.
-            unsafe {
-                write_optional_error_text(
-                    &mut output.error_text,
-                    "internal panic in protocol_chat_render",
-                )
-            };
-            return KESTREL_ERR_INTERNAL;
-        }
-    };
-    let metadata = if rendered.stop_token_ids.is_empty()
-        && rendered.stop_strings.is_empty()
-        && rendered.media.is_empty()
-    {
-        Vec::new()
-    } else {
-        let metadata = ChatRenderMetadata {
-            stop_token_ids: rendered.stop_token_ids.clone(),
-            stop_strings: rendered.stop_strings.clone(),
-            media: rendered.media.clone(),
-        };
-        match serde_json::to_vec(&metadata) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let message = format!("failed to serialize chat metadata: {error}");
-                // SAFETY: output.error_text is a valid caller-provided buffer.
-                unsafe { write_optional_error_text(&mut output.error_text, &message) };
-                return KESTREL_ERR_INTERNAL;
-            }
-        }
-    };
-    let tokens_len = usize_to_u64(rendered.tokens.len());
-    let metadata_len = usize_to_u64(metadata.len());
-    let tokens_fit = !output.tokens.data.is_null() && output.tokens.capacity >= tokens_len;
-    let metadata_fit =
-        !output.metadata_json.data.is_null() && output.metadata_json.capacity >= metadata_len;
-    if !tokens_fit || !metadata_fit {
-        output.tokens.length = tokens_len;
-        output.metadata_json.length = metadata_len;
-        return KESTREL_ERR_BUFFER_TOO_SMALL;
-    }
-    if !rendered.tokens.is_empty() {
-        // SAFETY: tokens buffer covers capacity >= tokens_len tokens.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                rendered.tokens.as_ptr(),
-                output.tokens.data,
-                rendered.tokens.len(),
-            )
-        };
-    }
-    output.tokens.length = tokens_len;
-    if !metadata.is_empty() {
-        // SAFETY: metadata buffer covers capacity >= metadata_len bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                metadata.as_ptr(),
-                output.metadata_json.data,
-                metadata.len(),
-            )
-        };
-    }
-    output.metadata_json.length = metadata_len;
-    output.error_text.length = 0;
-    output.flags = u32::from(rendered.open_thinking);
-    match (
-        rendered.thinking_budget_max,
-        rendered.thinking_close_token_id,
-    ) {
-        (Some(max_tokens), Some(close_token)) => {
-            output.thinking_budget_max = max_tokens;
-            output.thinking_close_token_id = close_token;
-        }
-        _ => {
-            output.thinking_budget_max = 0;
-            output.thinking_close_token_id = 0;
-        }
-    }
-    KESTREL_OK
 }
 
 pub(super) unsafe extern "C" fn protocol_output_parser_create(

@@ -5,6 +5,7 @@
 //! reference backend plugin and dense golden models.
 
 mod common;
+use common::raw::{RawTensor, write_raw_safetensors};
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -84,37 +85,6 @@ enum FixtureQuant {
         scale_inv: bool,
         scale_dtype: ScaleDtype,
     },
-}
-
-struct RawTensor {
-    name: String,
-    dtype: &'static str,
-    shape: Vec<u64>,
-    bytes: Vec<u8>,
-}
-
-fn write_raw_safetensors(path: &Path, tensors: &[RawTensor]) {
-    let mut header = Map::new();
-    let mut data = Vec::new();
-    for tensor in tensors {
-        let start = data.len() as u64;
-        data.extend_from_slice(&tensor.bytes);
-        let end = data.len() as u64;
-        header.insert(
-            tensor.name.clone(),
-            json!({
-                "dtype": tensor.dtype,
-                "shape": tensor.shape,
-                "data_offsets": [start, end],
-            }),
-        );
-    }
-    let header_bytes = serde_json::to_vec(&Value::Object(header)).expect("serialize header");
-    let mut file = File::create(path).expect("create safetensors");
-    file.write_all(&(header_bytes.len() as u64).to_le_bytes())
-        .expect("write header length");
-    file.write_all(&header_bytes).expect("write header");
-    file.write_all(&data).expect("write tensor data");
 }
 
 fn matrix_specs(config: &GlimmerConfig) -> Vec<(String, Vec<u64>)> {
@@ -342,6 +312,16 @@ fn dense_golden_dir(prefix: &str, golden: &BTreeMap<String, TensorData>) -> Temp
 }
 
 fn load_direct_logits(plugin_path: &Path, model_dir: &Path, quant: GlimmerWeightQuant) -> Vec<f32> {
+    tiered_logits(plugin_path, model_dir, quant, None).0
+}
+
+fn tiered_logits(
+    plugin_path: &Path,
+    model_dir: &Path,
+    quant: GlimmerWeightQuant,
+    budget: Option<u64>,
+) -> (Vec<f32>, u64) {
+    use kestrel_model_glimmer::model::WeightSource;
     let config = GlimmerConfig::from_dir(model_dir).expect("parse config");
     let reader = WeightReader::open(model_dir).expect("open weights");
     let plugin = Plugin::load(plugin_path).expect("load plugin");
@@ -351,15 +331,24 @@ fn load_direct_logits(plugin_path: &Path, model_dir: &Path, quant: GlimmerWeight
         &context,
         &stream,
         config,
-        &reader,
-        KESTREL_DTYPE_F32,
-        MAX_CONTEXT,
-        BLOCK_SIZE,
-        KV_BLOCKS,
-        1,
-        DEFAULT_PREFILL_CHUNK_TOKENS,
-        quant,
-        GlimmerKvQuant::None,
+        match budget {
+            None => WeightSource::Resident(&reader),
+            Some(host_bytes) => WeightSource::StreamMlp {
+                reader: std::sync::Arc::new(reader),
+                resident_layers: 1,
+                host_bytes,
+            },
+        },
+        kestrel_model_glimmer::model::GlimmerLoadConfig {
+            compute_dtype: KESTREL_DTYPE_F32,
+            max_context: MAX_CONTEXT,
+            block_size: BLOCK_SIZE,
+            num_kv_blocks: KV_BLOCKS,
+            max_sequences: 1,
+            prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK_TOKENS,
+            quant,
+            kv_quant: GlimmerKvQuant::None,
+        },
     )
     .expect("load Glimmer model");
     let positions: Vec<u32> = (0..PROMPT.len() as u32).collect();
@@ -386,7 +375,10 @@ fn load_direct_logits(plugin_path: &Path, model_dir: &Path, quant: GlimmerWeight
     context
         .copy_d2h(&stream, model.logits_buffer(), 0, &mut bytes)
         .expect("copy logits");
-    decode_to_f32(&bytes, KESTREL_DTYPE_F32).expect("decode logits")
+    (
+        decode_to_f32(&bytes, KESTREL_DTYPE_F32).expect("decode logits"),
+        model.cached_weight_bytes(),
+    )
 }
 
 fn assert_logits_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
@@ -662,15 +654,17 @@ fn malformed_quant_sources_fail_closed() {
         &context,
         &stream,
         config,
-        &reader,
-        KESTREL_DTYPE_F32,
-        MAX_CONTEXT,
-        BLOCK_SIZE,
-        KV_BLOCKS,
-        1,
-        DEFAULT_PREFILL_CHUNK_TOKENS,
-        GlimmerWeightQuant::Dense,
-        GlimmerKvQuant::None,
+        kestrel_model_glimmer::model::WeightSource::Resident(&reader),
+        kestrel_model_glimmer::model::GlimmerLoadConfig {
+            compute_dtype: KESTREL_DTYPE_F32,
+            max_context: MAX_CONTEXT,
+            block_size: BLOCK_SIZE,
+            num_kv_blocks: KV_BLOCKS,
+            max_sequences: 1,
+            prefill_chunk_tokens: DEFAULT_PREFILL_CHUNK_TOKENS,
+            quant: GlimmerWeightQuant::Dense,
+            kv_quant: GlimmerKvQuant::None,
+        },
     )
     .err()
     .expect("missing FP8 scale must fail closed");
@@ -775,5 +769,31 @@ fn fused_gate_up_source_matches_separate_golden() {
             tolerance,
             if nvfp4 { "fused nvfp4" } else { "fused dense" },
         );
+    }
+}
+
+#[test]
+fn tiered_nvfp4_preserves_logits_and_only_caches_whole_layers() {
+    let plugin = require_plugin_path();
+    let (dir, _, _) = build_quant_fixture(
+        "tiered-nvfp4",
+        FixtureQuant::Nvfp4Ct {
+            with_global: true,
+            gate_up_globals: Some((0.5, 0.25)),
+        },
+    );
+    let quant = GlimmerWeightQuant::Dense;
+    let reference = load_direct_logits(&plugin, dir.path(), quant);
+    let layer = 3 * 64 * 64 * 9 / 16 + 8;
+    for (budget, expected) in [
+        (0, 0),
+        (layer - 1, 0),
+        (layer, layer),
+        (layer * 3, layer * 2),
+        (u64::MAX, layer * 2 + 300 * 64 * 9 / 16 + 4),
+    ] {
+        let (actual, used) = tiered_logits(&plugin, dir.path(), quant, Some(budget));
+        assert_eq!(used, expected);
+        assert_eq!(actual, reference);
     }
 }

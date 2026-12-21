@@ -90,15 +90,17 @@ fn load_model(
         &context,
         &stream,
         config,
-        &reader,
-        KESTREL_DTYPE_F32,
-        MAX_CONTEXT,
-        BLOCK_SIZE,
-        KV_BLOCKS,
-        2,
-        16,
-        GlimmerWeightQuant::Dense,
-        GlimmerKvQuant::None,
+        kestrel_model_glimmer::model::WeightSource::Resident(&reader),
+        kestrel_model_glimmer::model::GlimmerLoadConfig {
+            compute_dtype: KESTREL_DTYPE_F32,
+            max_context: MAX_CONTEXT,
+            block_size: BLOCK_SIZE,
+            num_kv_blocks: KV_BLOCKS,
+            max_sequences: 2,
+            prefill_chunk_tokens: 16,
+            quant: GlimmerWeightQuant::Dense,
+            kv_quant: GlimmerKvQuant::None,
+        },
     )
     .expect("load model");
     (plugin, context, stream, model)
@@ -628,4 +630,85 @@ fn vision_weight_loader_validates_shapes_biases_and_rejects_quantized_sources() 
         vision_weight_bytes_estimate(&config, kestrel_backend_abi::KESTREL_DTYPE_F16).expect("f16");
     assert_eq!(f32_bytes, f16_bytes * 2);
     assert!(f32_bytes > 0);
+}
+
+#[test]
+fn mixed_vision_projection_matches_dense_reference() {
+    use common::raw::{RawTensor, write_raw_safetensors};
+    use kestrel_weights::{
+        dequantize_nvfp4_canonical_f32, fp8_e4m3_to_f32, quantize_nvfp4_canonical,
+        split_nvfp4_scales_with_global,
+    };
+    let mut config_json = vision_config_value();
+    config_json["vision_config"]["intermediate_size"] = serde_json::json!(64);
+    let config = GlimmerConfig::from_value(&config_json).expect("config");
+    let mut golden = synthetic_vision_weights(&config, WEIGHT_SEED);
+    let mut tensors = Vec::new();
+    for (name, tensor) in &mut golden {
+        let shape = tensor.shape.clone();
+        if name.ends_with("layers.0.mlp.fc1.weight") {
+            let (codes, canonical) =
+                quantize_nvfp4_canonical(&tensor.values, 64, 16, 0.5, name).unwrap();
+            let (scales, global) = split_nvfp4_scales_with_global(&canonical).unwrap();
+            tensor.values = dequantize_nvfp4_canonical_f32(&codes, &canonical, 64, 16).unwrap();
+            tensors.push(RawTensor {
+                name: name.clone(),
+                dtype: "U8",
+                shape: vec![64, 8],
+                bytes: codes,
+            });
+            tensors.push(RawTensor {
+                name: format!("{name}_scale"),
+                dtype: "F8_E4M3",
+                shape: vec![64, 1],
+                bytes: scales.to_vec(),
+            });
+            tensors.push(RawTensor {
+                name: format!("{name}_scale_2"),
+                dtype: "F32",
+                shape: vec![1],
+                bytes: global.to_le_bytes().to_vec(),
+            });
+        } else if name.ends_with("layers.0.mlp.fc2.weight") {
+            let codes: Vec<u8> = (0..1024)
+                .map(|i| if i % 3 == 0 { 0xb8 } else { 0x38 })
+                .collect();
+            let scales: Vec<u8> = (0..32).map(|i| 121 + i % 3).collect();
+            tensor.values = codes
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| fp8_e4m3_to_f32(v) * 2.0f32.powi(i32::from(scales[i / 32]) - 127))
+                .collect();
+            tensors.push(RawTensor {
+                name: name.clone(),
+                dtype: "F8_E4M3",
+                shape,
+                bytes: codes,
+            });
+            tensors.push(RawTensor {
+                name: format!("{name}_scale_inv"),
+                dtype: "U8",
+                shape: vec![16, 2],
+                bytes: scales,
+            });
+        } else {
+            tensors.push(RawTensor {
+                name: name.clone(),
+                dtype: "F32",
+                shape,
+                bytes: tensor.values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            });
+        }
+    }
+    let dir = TempDir::new("mixed-vision");
+    dir.write("config.json", &config_json.to_string());
+    write_raw_safetensors(&dir.path().join("model.safetensors"), &tensors);
+    let (_plugin, context, stream, model) = load_model(&require_plugin_path(), dir.path());
+    let original = test_image(20, 12, 1);
+    let naive = NaiveVision::from_raw_weights(&config, &golden);
+    let (expected, grid) = naive.encode(&original);
+    let image = VisionImage::from_original(&original, &grid, TINY_PATCH).expect("image");
+    let (actual, _) = encode_with_tower(&context, &stream, &model, &[image]);
+    let diff = max_abs_diff(&actual, &flatten_rows(&expected));
+    assert!(diff < 1e-4, "tower error {diff}");
 }

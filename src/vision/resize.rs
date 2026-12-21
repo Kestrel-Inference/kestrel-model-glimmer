@@ -28,29 +28,32 @@ fn lanczos3(value: f64) -> f64 {
 }
 
 /// Per-output-sample normalized tap list `(source_index, weight)`.
-fn axis_weights(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, f64)>> {
+fn axis_weights(src_len: usize, dst_len: usize) -> Result<Vec<Vec<(usize, f64)>>, String> {
     let scale = src_len as f64 / dst_len as f64;
     let filter_scale = scale.max(1.0);
     let support = LANCZOS_SIDEBAND * filter_scale;
-    let mut result = Vec::with_capacity(dst_len);
+    let last = src_len - 1;
+    let source_index =
+        |coordinate: f64| super::geometry::grid_index(coordinate.clamp(0.0, last as f64));
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(dst_len)
+        .map_err(|e| e.to_string())?;
     for dst in 0..dst_len {
         let center = (dst as f64 + 0.5) * scale - 0.5;
-        let start = (center - support).floor() as i64;
-        let end = (center + support).ceil() as i64;
+        let start = source_index((center - support).floor())?;
+        let end = source_index((center + support).ceil())?;
         let mut taps: Vec<(usize, f64)> = Vec::new();
         let mut sum = 0.0f64;
         for src in start..=end {
-            if src < 0 || src >= src_len as i64 {
-                continue;
-            }
             let weight = lanczos3((src as f64 - center) / filter_scale);
             if weight != 0.0 {
-                taps.push((src as usize, weight));
+                taps.push((src, weight));
                 sum += weight;
             }
         }
         if taps.is_empty() {
-            let nearest = center.round().clamp(0.0, (src_len - 1) as f64) as usize;
+            let nearest = source_index(center.round())?;
             taps.push((nearest, 1.0));
         } else if sum != 0.0 {
             for (_, weight) in &mut taps {
@@ -59,7 +62,22 @@ fn axis_weights(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, f64)>> {
         }
         result.push(taps);
     }
-    result
+    Ok(result)
+}
+
+fn rgb_len(height: usize, width: usize) -> Result<usize, String> {
+    height
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(3))
+        .filter(|&n| n > 0 && n <= isize::MAX as usize)
+        .ok_or_else(|| "RGB dimensions are empty or overflow".into())
+}
+
+pub(super) fn validate_rgb(img: &RgbImage) -> Result<(), String> {
+    if rgb_len(img.height, img.width)? != img.data.len() {
+        return Err("RGB payload does not match geometry".into());
+    }
+    Ok(())
 }
 
 /// Resizes an RGB8 image with anti-aliased Lanczos3 and clamps/rounds to u8
@@ -69,16 +87,17 @@ pub fn resize_rgb_lanczos(
     target_h: usize,
     target_w: usize,
 ) -> Result<RgbImage, String> {
-    if target_h == 0 || target_w == 0 {
-        return Err("resize_rgb_lanczos: target dims must be positive".to_string());
-    }
+    validate_rgb(img)?;
+    let output_len = rgb_len(target_h, target_w)?;
+    let temp_len = rgb_len(img.height, target_w)?;
+    std::alloc::Layout::array::<f32>(temp_len).map_err(|e| e.to_string())?;
     if img.height == target_h && img.width == target_w {
         return Ok(img.clone());
     }
-    let x_weights = axis_weights(img.width, target_w);
-    let y_weights = axis_weights(img.height, target_h);
+    let x_weights = axis_weights(img.width, target_w)?;
+    let y_weights = axis_weights(img.height, target_h)?;
     // Horizontal pass into an f32 intermediate [src_h, dst_w, 3].
-    let mut temp = vec![0.0f32; img.height * target_w * 3];
+    let mut temp = vec![0.0f32; temp_len];
     for y in 0..img.height {
         let src_row = y * img.width * 3;
         for (x, taps) in x_weights.iter().enumerate() {
@@ -90,13 +109,11 @@ pub fn resize_rgb_lanczos(
                 }
             }
             let dst = (y * target_w + x) * 3;
-            for c in 0..3 {
-                temp[dst + c] = acc[c] as f32;
-            }
+            temp[dst..dst + 3].copy_from_slice(&acc.map(super::feature_f32));
         }
     }
     // Vertical pass into u8 with clamp + round.
-    let mut data = vec![0u8; target_h * target_w * 3];
+    let mut data = vec![0u8; output_len];
     for (y, taps) in y_weights.iter().enumerate() {
         for x in 0..target_w {
             let mut acc = [0.0f64; 3];
@@ -119,6 +136,15 @@ pub fn resize_rgb_lanczos(
 mod tests {
     use super::resize_rgb_lanczos;
     use kestrel_vision::RgbImage;
+
+    #[test]
+    fn checked_geometry_rejects_invalid_identity_and_oversized_output() {
+        let mut img = RgbImage::solid(2, 2, [1, 2, 3]).unwrap();
+        img.data.pop();
+        assert!(resize_rgb_lanczos(&img, 2, 2).is_err());
+        img.data.push(3);
+        assert!(resize_rgb_lanczos(&img, usize::MAX, 1).is_err());
+    }
 
     #[test]
     fn lanczos_preserves_solid_color_and_dimensions() {

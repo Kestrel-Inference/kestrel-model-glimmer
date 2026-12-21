@@ -22,3 +22,8 @@ pub use weights::{
     VISION_PATCH_EMBED_TENSOR, checkpoint_has_vision_weights, checkpoint_has_vision_weights_dir,
     load_vision_runtime, vision_weight_bytes_estimate,
 };
+
+/// Vision tables and intermediate image features use FP32 after FP64 evaluation.
+fn feature_f32(value: f64) -> f32 {
+    value as f32
+}

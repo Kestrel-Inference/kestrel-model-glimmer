@@ -3,12 +3,18 @@
 //! deterministic prefill/decode generation loop (sequential request batching).
 mod decode_graph;
 mod load;
+mod load_plan;
+mod lookup;
+mod placement;
+mod prefill;
+pub(crate) mod profile;
 mod spec;
+pub(crate) mod startup;
 mod support;
 #[cfg(test)]
 mod tests;
 use crate::config::GlimmerConfig;
-use crate::dflash2::SlidingRingSnapshot;
+
 pub use crate::dflash2::default_dflash2_sidecar_dir;
 use crate::engine::decode_graph::DecodeGraphRuntime;
 use crate::kv_quant::GlimmerKvQuant;
@@ -20,17 +26,24 @@ use kestrel_backend::{Context, Plugin, Stream};
 use kestrel_dflash2::{DraftDenseQuant, DraftRuntime};
 use kestrel_engine::batch::{checked_u32, checked_u64, kv_error, prompt_to_i32, validate_requests};
 use kestrel_engine::sampling::SampleScratch;
-use kestrel_engine::thinking::ThinkingState;
 use kestrel_engine::types::{
     EngineError, FinishReason, GenerateOutput, GenerateRequest, SamplingParams, SpecDecodeStats,
 };
 use kestrel_engine::validate_runtime_limits;
 use kestrel_kv::PagedKvPool;
 use kestrel_plan::ExecutionPlan;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
-use support::{accept_sampled, build_block_table_into, validate_sampling};
+use support::{TokenStream, build_block_table_into, validate_sampling};
 /// Default maximum number of prompt tokens per prefill forward pass.
 pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 512;
+
+/// Placement constraints for nonresident MLP weights.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MlpPolicy {
+    pub force_stream: bool,
+    pub host_bytes: u64,
+}
 
 /// Engine configuration for the Muse-Glimmer model package.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +102,13 @@ impl GlimmerEngineConfig {
 
 pub struct GlimmerEngine {
     decode_graph: DecodeGraphRuntime,
-    _plugin: Plugin,
+    plugin: Plugin,
+    storage: startup::StorageReport,
+    placement: Option<placement::VisionSwap>,
+    lookup_tokens: usize,
+    numbers: lookup::Numbers,
+    profile: profile::Mode,
+    request_number: u64,
     context: Context,
     stream: Stream,
     model: GlimmerModel,
@@ -104,7 +123,9 @@ pub struct GlimmerEngine {
     max_blocks_per_seq: usize,
     prefix_cache: Option<PrefixCache>,
     draft: Option<DraftRuntime>,
-    ring_snapshot: Option<SlidingRingSnapshot>,
+
+    // Slot zero holds only the most recently committed speculative session.
+    draft_session: Option<(u64, usize)>,
     spec_stats: SpecDecodeStats,
     decode_graph_suppressed: bool,
 }
@@ -190,7 +211,7 @@ impl GlimmerEngine {
         validate_requests(requests, &self.plan)?;
         let mut outputs = Vec::with_capacity(requests.len());
         for (request_index, request) in requests.iter().enumerate() {
-            outputs.push(self.generate_one(request_index, request, &mut on_token)?);
+            outputs.push(self.profiled_request(request_index, request, &mut on_token)?);
         }
         Ok(outputs)
     }
@@ -219,6 +240,9 @@ impl GlimmerEngine {
             ));
         }
         if has_media {
+            let timer = self.media_timer()?;
+            self.prepare_vision()?;
+            self.record_media(timer, "prepare_vision")?;
             let _ = self.require_vision_runtime()?;
         }
         if request.max_new_tokens == 0 {
@@ -228,18 +252,25 @@ impl GlimmerEngine {
             });
         }
         let projection: Option<MediaProjection> = if has_media {
+            let timer = self.media_timer()?;
             let vision = self.require_vision_runtime()?;
-            media::encode_request_media(
+            let encoded = media::encode_request_media(
                 &self.context,
                 &self.stream,
                 &self.config,
                 vision,
                 &request.media,
                 &validated_grids,
-            )?
+            )?;
+            self.record_media(timer, "encode")?;
+            encoded
         } else {
             None
         };
+        let timer = if has_media { self.media_timer()? } else { None };
+        self.fit_text_kv(request)?;
+        self.prepare_text()?;
+        self.record_media(timer, "prepare_text")?;
         let prompt_i32 = prompt_to_i32(&request.prompt)?;
         let seq_id = checked_u64(request_index + 1, "sequence id")?;
         let session_id = request.session_id;
@@ -254,176 +285,58 @@ impl GlimmerEngine {
             .register_sequence(seq_id, &prompt_i32, false)
             .map_err(kv_error)?;
         let prefix = prefix_hit.map(|prefix_len| (session_id, prefix_len));
-        self.decode_graph_suppressed = has_media;
-        let result = if self.draft.is_some() && prefix.is_none() && !has_media {
-            self.run_sequence_speculative(request_index, request, seq_id, on_token)
-        } else {
-            self.run_sequence(
-                request_index,
-                request,
-                seq_id,
-                prefix,
-                projection.as_ref(),
-                on_token,
-            )
-        };
+        self.decode_graph_suppressed = has_media || self.model.stages.is_some();
+        let lookup = self.lookup_tokens > 0
+            && request.sampling.temperature == 0.0
+            && request.session_id == 0;
+        let previous = self.draft_session.take();
+        let resume = prefix.is_some_and(|key| {
+            previous == Some(key)
+                && self.draft.as_ref().and_then(|d| d.context_end(0)) == Some(key.1)
+        });
+        let result =
+            if (self.draft.is_some() || lookup) && (prefix.is_none() || resume) && !has_media {
+                self.decode_graph.invalidate();
+                self.run_sequence_speculative(
+                    request_index,
+                    request,
+                    seq_id,
+                    prefix_hit.unwrap_or(0),
+                    on_token,
+                )
+            } else {
+                let output = TokenStream::new(request_index, request, on_token);
+                self.run_sequence(seq_id, prefix, projection.as_ref(), output)
+            };
         self.decode_graph_suppressed = false;
         self.pool.free_sequence(seq_id);
         result
     }
 
-    fn run_sequence<F>(
+    fn run_sequence<F: FnMut(usize, u32)>(
         &mut self,
-        request_index: usize,
-        request: &GenerateRequest,
         seq_id: u64,
         prefix: Option<(u64, usize)>,
         media: Option<&MediaProjection>,
-        on_token: &mut F,
-    ) -> Result<GenerateOutput, EngineError>
-    where
-        F: FnMut(usize, u32),
-    {
-        let prompt_len = request.prompt.len();
-        if prompt_len == 0 {
-            return Err(EngineError::InvalidArgument(
-                "prompt must not be empty".to_string(),
-            ));
-        }
-        let chunk_limit = self.prefill_chunk_tokens;
-        if chunk_limit == 0 {
-            return Err(EngineError::InvalidArgument(
-                "prefill_chunk_tokens must be greater than 0".to_string(),
-            ));
-        }
-        let mut kv_len = 0usize;
+        mut output: TokenStream<'_, F>,
+    ) -> Result<GenerateOutput, EngineError> {
+        let request = output.request;
         let mut block_table = Vec::new();
-        if let Some((session_id, prefix_len)) = prefix {
-            if prefix_len == 0 || prefix_len > prompt_len {
-                return Err(EngineError::Backend(format!(
-                    "prefix cache matched {prefix_len} tokens for prompt length {prompt_len}"
-                )));
-            }
-            let slots = self
-                .pool
-                .append_slots(seq_id, prefix_len)
-                .map_err(kv_error)?;
-            if slots.len() != prefix_len {
-                return Err(EngineError::Kv(format!(
-                    "sequence {seq_id} allocated {} slots for {prefix_len} prefix tokens",
-                    slots.len()
-                )));
-            }
-            let prefix_table = self
-                .pool
-                .block_table(seq_id)
-                .ok_or_else(|| {
-                    EngineError::Kv(format!("sequence {seq_id} is not registered in KV pool"))
-                })?
-                .to_vec();
-            {
-                let cache = self.prefix_cache.as_ref().ok_or_else(|| {
-                    EngineError::Backend("prefix cache was disabled after a lookup hit".to_string())
-                })?;
-                let snapshot = cache.snapshot(session_id).ok_or_else(|| {
-                    EngineError::Backend(
-                        "prefix cache snapshot disappeared after a lookup hit".to_string(),
-                    )
-                })?;
-                prefix::restore_prefix_state(
-                    &self.context,
-                    &self.stream,
-                    &self.model,
-                    snapshot,
-                    &prefix_table,
-                )?;
-                if prefix_len == prompt_len {
-                    prefix::restore_logits(&self.context, &self.stream, &self.model, snapshot)?;
-                }
-            }
-            kv_len = prefix_len;
-        }
-        while kv_len < prompt_len {
-            let remaining = prompt_len - kv_len;
-            let chunk_len = remaining.min(chunk_limit);
-            let chunk_end = kv_len + chunk_len;
-            let slots = self
-                .pool
-                .append_slots(seq_id, chunk_len)
-                .map_err(kv_error)?;
-            if slots.len() != chunk_len {
-                return Err(EngineError::Kv(format!(
-                    "sequence {seq_id} allocated {} slots for {chunk_len} chunk tokens",
-                    slots.len()
-                )));
-            }
-            let mut positions = Vec::with_capacity(chunk_len);
-            for offset in 0..chunk_len {
-                let position = kv_len.checked_add(offset).ok_or_else(|| {
-                    EngineError::InvalidArgument("prefill position overflows".to_string())
-                })?;
-                positions.push(checked_u32(position, "prefill position")?);
-            }
-            let seq_len = checked_u32(chunk_end, "prefill sequence length")?;
-            let query_len = checked_u32(chunk_len, "prefill chunk length")?;
-            let seq_lens = [seq_len];
-            let query_lens = [query_len];
-            build_block_table_into(
-                &self.pool,
-                seq_id,
-                self.max_blocks_per_seq,
-                &mut block_table,
-            )?;
-            let chunk_input = GlimmerForwardInput {
-                token_ids: &request.prompt[kv_len..chunk_end],
-                positions: &positions,
-                slot_mapping: &slots,
-                block_table: &block_table,
-                max_blocks_per_seq: self.max_blocks_per_seq,
-                seq_lens: &seq_lens,
-                query_lens: &query_lens,
-            };
-            if let Some(projection) = media
-                && let Some(relative) =
-                    media::chunk_scatter_positions(&projection.positions, kv_len, chunk_end)
-            {
-                let scatter = GlimmerMediaScatter {
-                    source: &projection.buffer,
-                    rows: projection.positions.len(),
-                    positions: &relative,
-                    text_hidden: projection.text_hidden,
-                };
-                self.forward_with_media(&chunk_input, Some(&scatter))?;
-            } else {
-                self.forward(&chunk_input)?;
-            }
-            kv_len = chunk_end;
-        }
+        self.prefill(seq_id, request, prefix, media, &mut block_table)?;
+        let mut kv_len = request.prompt.len();
         let mut sample_scratch = SampleScratch::default();
-        let mut output = Vec::new();
         let mut forwarded_tokens = request.prompt.clone();
-        let mut thinking = ThinkingState::new(request.thinking_budget);
-        let mut pending = None;
-        let mut finish = None;
-        let sampled = self.sample_token(
-            &request.sampling,
-            request.sampling.seed,
-            &mut sample_scratch,
-        )?;
-        accept_sampled(
-            request_index,
-            request,
-            sampled,
-            &mut output,
-            &mut thinking,
-            &mut pending,
-            &mut finish,
-            on_token,
-        );
-        while finish.is_none() {
-            let token = pending.take().ok_or_else(|| {
-                EngineError::Backend("active sequence has no pending token".to_string())
-            })?;
+        let finish_reason = loop {
+            let seed = request
+                .sampling
+                .seed
+                .wrapping_add(output.tokens.len() as u64);
+            let sampled = self.sample_token(&request.sampling, seed, &mut sample_scratch)?;
+            let token = match output.accept(sampled) {
+                ControlFlow::Break(reason) => break reason,
+                ControlFlow::Continue(token) => token,
+            };
+            self.ensure_text_kv(seq_id, kv_len, 1)?;
             let decode_slots = self.pool.append_slots(seq_id, 1).map_err(kv_error)?;
             let slot = match decode_slots.as_slice() {
                 [slot] => *slot,
@@ -459,39 +372,24 @@ impl GlimmerEngine {
             };
             self.forward_decode(&decode_input)?;
             forwarded_tokens.push(token);
-            let seed = request.sampling.seed.wrapping_add(output.len() as u64);
-            let sampled = self.sample_token(&request.sampling, seed, &mut sample_scratch)?;
-            accept_sampled(
-                request_index,
-                request,
-                sampled,
-                &mut output,
-                &mut thinking,
-                &mut pending,
-                &mut finish,
-                on_token,
-            );
-        }
-        let finish_reason = finish.ok_or_else(|| {
-            EngineError::Backend("generation finished without a reason".to_string())
-        })?;
+        };
         if media.is_none() {
             self.store_prefix_snapshot(seq_id, request.session_id, &forwarded_tokens)?;
         }
+
         Ok(GenerateOutput {
-            tokens: output,
+            tokens: output.tokens,
             finish_reason,
         })
     }
-
     fn store_prefix_snapshot(
         &mut self,
         seq_id: u64,
         session_id: u64,
         forwarded_tokens: &[u32],
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         if self.prefix_cache.is_none() || session_id == 0 || forwarded_tokens.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let required = prefix::snapshot_bytes(&self.model, forwarded_tokens.len())?;
         let prepared = self
@@ -499,7 +397,7 @@ impl GlimmerEngine {
             .as_mut()
             .is_some_and(|cache| cache.prepare_room(session_id, required));
         if !prepared {
-            return Ok(());
+            return Ok(false);
         }
         let block_table = self
             .pool
@@ -515,10 +413,10 @@ impl GlimmerEngine {
             forwarded_tokens.to_vec(),
             &block_table,
         )?;
-        if let Some(cache) = self.prefix_cache.as_mut() {
-            let _ = cache.commit(session_id, snapshot);
-        }
-        Ok(())
+        Ok(self
+            .prefix_cache
+            .as_mut()
+            .is_some_and(|cache| cache.commit(session_id, snapshot)))
     }
 
     fn forward(&mut self, input: &GlimmerForwardInput<'_>) -> Result<(), EngineError> {
@@ -581,6 +479,11 @@ impl GlimmerEngine {
         let temperatures = [sampling.temperature];
         let top_p = [sampling.top_p];
         let top_k = [sampling.top_k];
+        let timer = self
+            .model
+            .stages
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         let tokens = scratch.sample_rows(
             &self.context,
             &self.stream,
@@ -594,6 +497,9 @@ impl GlimmerEngine {
             &[seed],
             &[sampling.min_p],
         )?;
+        if let (Some(stages), Some(start)) = (&self.model.stages, timer) {
+            stages.add("sampling", "last", 1, start.elapsed());
+        }
         tokens
             .first()
             .copied()

@@ -1,0 +1,387 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glimmer 推理监控 · Kestrel</title>
+<style>
+:root{--ink:#152c32;--muted:#536974;--line:#dce4e5;--green:#007569;--orange:#b44d12}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7f7;color:var(--ink);font:14px/1.55 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main,.bar{width:min(1220px,94%);margin:auto}
+header{background:#122f34;color:#fff}
+.bar,.row,label,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.bar{padding:15px 0}
+.brand{display:flex;align-items:center;gap:8px;font-size:20px;letter-spacing:-.7px}
+.bar span{color:#c5dcde}
+#stamp,#device{overflow-wrap:anywhere;max-width:100%}
+#state{margin-left:auto}
+#state:before{content:"";display:inline-block;width:8px;height:8px;background:#ffc382;border-radius:50%;margin-right:8px}
+#state.live:before{background:#6ce7c3}
+.row{justify-content:space-between}
+.heading{margin:26px 0 18px}
+h1,h2,p{margin:0}
+h1{font-size:26px;letter-spacing:-.7px}
+h2{font-size:16px}
+p,small,.hint{font-size:13px;color:var(--muted)}
+button{border:1px solid #bfcfce;background:white;color:var(--ink);padding:8px 14px;border-radius:7px;cursor:pointer;font:inherit;font-weight:550}
+button:hover{border-color:var(--green);color:var(--green)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #2284cc;outline-offset:2px}
+#pause{background:var(--green);border-color:var(--green);color:white}
+#pause:hover{background:#00594e}
+section,aside{background:white;border:1px solid var(--line);border-radius:12px;min-width:0}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:20px 0}
+.metric{padding:0 24px;overflow-wrap:anywhere}
+.metric+.metric{border-left:1px solid var(--line)}
+.metric strong{font-size:clamp(25px,3vw,37px);letter-spacing:-1px;line-height:1.65}
+.metric:first-child strong,.active button{color:var(--green)}
+.metric:nth-child(2) strong{color:var(--orange)}
+.grid{display:grid;grid-template-columns:minmax(0,2.1fr) minmax(300px,1fr);gap:16px;margin:16px 0}
+.grid>*{padding:20px 24px}
+#plot{min-height:190px;display:grid;place-items:center;color:var(--muted);margin:8px 0}
+#plot svg{width:100%;display:block;font:12px system-ui;fill:var(--muted)}
+#plot circle{fill:var(--green);stroke:white;stroke-width:1.5}
+#plot circle:hover{fill:var(--orange)}
+#hardware .row{font-size:13px;gap:5px;margin-top:14px}
+.track{background:#ebf0f1;height:6px;border-radius:3px;margin-top:7px;overflow:hidden}
+.track i{background:var(--green);display:block;height:100%}
+summary,label,input{cursor:pointer}
+summary{color:var(--green);padding:6px 0}
+label{gap:5px}
+input{accent-color:var(--green);height:16px;width:16px}
+.history{margin-bottom:36px;overflow:hidden}
+.history>.row{padding:15px 22px}
+.scroll{overflow:auto;max-height:440px}
+details{max-width:100%}
+details[open]{width:100%}
+details .scroll{max-height:210px}
+#stages{margin-bottom:16px}
+#stages summary{padding:14px 20px;overflow-wrap:anywhere}
+#stages .row{padding:0 20px 14px}
+#stages .scroll{max-height:300px;border-radius:0 0 12px 12px}
+#stages select{border:1px solid #bfcfce;background:white;color:var(--ink);border-radius:5px;padding:6px;font:inherit;max-width:100%}
+#stages td:nth-child(2),#stages th:nth-child(2){text-align:left}
+#stages td:first-child{font-weight:600;color:var(--green)}
+#stages td[data-phase="verify"]{color:var(--orange)}
+#stages td[data-phase="draft"]{color:#64469b}
+#stages td:nth-child(4){background:linear-gradient(to right,#e4f6f1 var(--share),transparent var(--share))}
+#hotspot{margin-left:10px}
+table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:right;font-size:13px}
+th,td{padding:10px 16px;border-top:1px solid var(--line)}
+th{font-weight:500;background:#f7fafa;color:var(--muted);position:sticky;top:0}
+th:first-child,td:first-child{text-align:left}
+td button{border:none;background:none;padding:2px 6px;font-weight:650}
+#requests tr{cursor:pointer}
+#requests tr:hover{background:#f0f6f6}
+#requests .active{background:#e4f6f1;box-shadow:inset 3px 0 var(--green)}
+#notice,.error{color:#993800}
+#notice:not(:empty){padding:10px 0}
+@media(max-width:850px){
+.grid{grid-template-columns:1fr}
+.metrics{grid-template-columns:1fr 1fr;row-gap:18px}
+.metric:nth-child(3){border:0}
+.metric,.grid>*,.history>.row{padding-inline:15px}
+}
+@media(max-width:540px){
+.bar{gap:8px}
+.bar .caption{display:none}
+.heading{margin:16px 0}
+h1{font-size:22px}
+p,small,.hint{font-size:12px}
+.actions{gap:8px}
+button{padding:10px 14px}
+details th,details td{padding:8px}
+#stamp{width:100%;text-align:right}
+}
+</style>
+<header>
+<div class="bar">
+<b class="brand"><svg width="32" height="29" viewBox="0 0 32 29" aria-hidden="true"><path d="M0 2h31L14 12 8 10z" fill="#75efd1"/><path d="M9 13l7 2L30 7 11 27l3-9z" fill="white"/></svg>Kestrel</b>
+<span class="caption">/　推理监控</span>
+<span id="state" role="status">连接中</span><span id="stamp"></span>
+</div>
+</header>
+<main>
+<div class="heading row">
+<div><h1>Muse Glimmer 1.5</h1><p id="meta"></p></div>
+<div class="actions">
+<button id="open">导入 JSONL</button><input type="file" id="file" hidden accept=".jsonl,.log,.txt">
+<button id="pause">暂停刷新</button>
+</div>
+</div>
+<div role="alert" id="notice"></div>
+<section class="metrics" id="metrics" aria-label="请求性能"></section>
+<div class="grid">
+<section>
+<div class="row"><h2>Prefill 分块速度</h2><small id="progress"></small></div>
+<div id="plot"></div>
+<div class="row"><p id="range"></p><details id="chunks"><summary>查看分块明细</summary>
+<div class="scroll"><table aria-label="分块耗时"><thead><tr><th>Token 区间</th><th>耗时</th><th>tok/s</th></tr></thead><tbody id="blocks"></tbody></table></div>
+</details></div>
+</section>
+<aside>
+<div class="row"><h2>运行状态</h2><small id="device"></small></div>
+<div id="hardware"></div>
+</aside>
+</div>
+<section id="stages" hidden>
+<details>
+<summary><b>阶段耗时</b><span id="hotspot"></span></summary>
+<div class="row">
+<select id="phase" aria-label="按推理阶段筛选"></select>
+<p>profile=stages 会逐阶段同步并关闭图回放，耗时包含同步开销。</p>
+</div>
+<div class="scroll" tabindex="0" role="region" aria-label="按耗时排序的热点明细">
+<table aria-label="阶段耗时明细">
+<thead><tr><th>阶段</th><th>操作</th><th aria-sort="descending">累计耗时 ↓</th><th>占请求</th><th>调用次数</th><th>平均耗时</th><th>单次峰值</th><th>峰值层号</th></tr></thead>
+<tbody id="hotspots"></tbody>
+</table></div>
+</details>
+</section>
+<section class="history">
+<div class="row"><h2>请求历史 <small id="count"></small></h2>
+<label><input type="checkbox" id="follow" checked>跟随最新请求</label></div>
+<div class="scroll"><table aria-label="请求历史，选择请求查看详情">
+<thead><tr><th>请求</th><th>状态</th><th>输入</th><th>输出</th><th>Prefill (tok/s)</th><th>Decode (tok/s)</th><th>首词</th><th>间隔 P95</th><th>总耗时</th></tr></thead>
+<tbody id="requests"></tbody></table></div>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const fmt = (n,d=0) => Number.isFinite(n) ? n.toLocaleString('zh-CN',{maximumFractionDigits:d,minimumFractionDigits:d}) : '—';
+const time = us => !Number.isFinite(us) ? '—' : us >= 1e6 ? fmt(us/1e6,2)+' s' : fmt(us/1e3,1)+' ms';
+const ratio = (a,b) => Number.isFinite(a) && b>0 ? fmt(100*a/b,1)+'%' : '—';
+let snapshot={events:[]}, selected, paused=false, source='', pending;
+function summarize(events) {
+  const rows=new Map();
+  let load={}, run=0;
+  for (const e of events) {
+    if (e?.event==='glimmer.load') {load=e; run++; continue}
+    if (!['glimmer.request','glimmer.prefill'].includes(e?.event) || !Number.isSafeInteger(e.request)) continue;
+    const key=run+'-'+e.request;
+    const r=rows.get(key) ?? {key,id:e.request,load,blocks:[],tokens:0,us:0};
+    r.prompt=e.prompt_tokens;
+    if (e.event==='glimmer.request') r.result=e;
+    else if (Number.isFinite(e.start) && Number.isFinite(e.end) && e.end>e.start && Number.isFinite(e.elapsed_us) && e.elapsed_us>0) {
+      r.blocks.push({...e,tps:(e.end-e.start)*1e6/e.elapsed_us});
+      r.tokens+=e.end-e.start;
+      r.us+=e.elapsed_us;
+    }
+    rows.set(key,r);
+  }
+  for (const r of rows.values()) {
+    r.delivery=r.result?.delivery ?? {};
+    r.saved=r.result?.prefix?.saved_tokens;
+    r.status=r.result ? (r.result.status==='ok'?'完成':'错误') :
+      (r.blocks.at(-1)?.end===r.prompt?'等待汇总':'预填充');
+    if (r.us) {
+      r.rate=r.tokens*1e6/r.us;
+      r.partial=Number.isFinite(r.saved) && r.tokens<r.prompt-r.saved;
+    }
+    else if (r.delivery.ttft_us>0 && r.prompt>r.saved) {
+      r.rate=(r.prompt-r.saved)*1e6/r.delivery.ttft_us;
+      r.estimated=true;
+    }
+  }
+  return {rows:[...rows.values()].reverse(),load};
+}
+function metric(label,n,unit,caption) {
+  return '<div class="metric"><b>'+label+'</b><div><strong>'+n+'</strong> <small>'+unit+'</small></div><p>'+caption+'</p></div>';
+}
+function renderMetrics(r,load) {
+  const d=r.delivery ?? {}, q=r.result ?? {};
+  const reason=q.finish_reason==='length'?'达到输出上限 (length)':
+    q.finish_reason==='stop'?'正常停止 (stop)':q.finish_reason;
+  $('meta').textContent=(r.key?'请求 #'+r.id+' · '+r.status:'等待请求')+
+    '　/　上下文 '+fmt(load.max_context)+' tokens'+
+    (Number.isSafeInteger(q.max_new_tokens)?'　/　输出预算 '+fmt(q.max_new_tokens)+' tokens':'')+
+    (typeof reason==='string' && reason?'　/　'+reason:'')+
+    (q.stage_sync||load.stage_sync?'　/　逐阶段同步':'');
+  $('metrics').innerHTML=
+    metric('Prefill 预填充',fmt(r.rate,2),'tok/s',r.estimated?'估算 · 新增 tokens ÷ 首词耗时':
+      r.us?(r.partial?'部分分块 · ':'')+fmt(r.tokens)+' tokens · '+time(r.us):'无分块记录')+
+    metric('Decode 解码',fmt(d.decode_tps,2),'tok/s','输出 '+fmt(q.output_tokens)+' tokens · '+time(d.decode_us))+
+    metric('首词延迟 TTFT',time(d.ttft_us),'','请求耗时 '+time(q.total_us))+
+    metric('前缀复用率',ratio(r.saved,r.prompt),'','复用 '+fmt(r.saved)+' / '+fmt(r.prompt)+' tokens');
+}
+function renderStages(q) {
+  const stages=Array.isArray(q?.stages)?q.stages.filter(s=>Number.isFinite(s?.total_us) &&
+    typeof s.phase==='string' && s.phase && typeof s.stage==='string'):[];
+  $('stages').hidden=!stages.length;
+  if (!stages.length) return;
+  const label=phase=>phase[0].toUpperCase()+phase.slice(1);
+  const duration=us=>Number.isFinite(us) && us<1000?fmt(us)+' µs':time(us);
+  const totals=new Map();
+  for (const s of stages) totals.set(s.phase,(totals.get(s.phase) ?? 0)+s.total_us);
+  const select=$('phase'), previous=select.value;
+  const phases=[...totals].sort((a,b)=>b[1]-a[1]);
+  select.replaceChildren(new Option('全部阶段',''),...phases.map(([name,us])=>
+    new Option(label(name)+' · '+duration(us),name)));
+  if (totals.has(previous)) select.value=previous;
+  stages.sort((a,b)=>b.total_us-a.total_us);
+  const peak=stages[0];
+  $('hotspot').textContent='最耗时 · '+label(peak.phase)+' / '+peak.stage+' · '+
+    duration(peak.total_us)+' · 占请求 '+ratio(peak.total_us,q.total_us);
+  const body=$('hotspots');
+  body.replaceChildren();
+  for (const s of stages) {
+    if (select.value && s.phase!==select.value) continue;
+    const row=body.insertRow();
+    const values=[label(s.phase),s.stage,duration(s.total_us),ratio(s.total_us,q.total_us),
+      fmt(s.calls),duration(s.total_us/s.calls),duration(s.max_us),fmt(s.max_layer)];
+    for (const value of values) row.insertCell().textContent=value;
+    row.cells[0].dataset.phase=s.phase;
+    if (q.total_us>0) row.cells[3].style.setProperty('--share',Math.min(100,100*s.total_us/q.total_us)+'%');
+  }
+}
+function stat(name,value,fraction) {
+  const bar=Number.isFinite(fraction)?'<div class="track"><i style="width:'+Math.max(0,Math.min(100,100*fraction))+'%"></i></div>':'';
+  return '<div class="row"><span class="hint">'+name+'</span><b>'+value+'</b></div>'+bar;
+}
+function renderHardware(r,load) {
+  const g=snapshot.gpu ?? {}, s=r.result?.spec ?? {}, mlp=r.result?.resident_mlp ?? load.resident_mlp;
+  $('device').textContent=snapshot.device || (source?'本地日志':'GPU 未上报');
+  $('hardware').innerHTML=
+    stat('当前显存',fmt(g.used,0)+' / '+fmt(g.total,0)+' MiB',g.used/g.total)+
+    stat('当前 GPU 利用率',fmt(g.util)+'% · '+fmt(g.power,1)+' W',g.util/100)+
+    stat('常驻 MLP',fmt(mlp)+' / '+fmt(load.layers)+' 层',mlp/load.layers)+
+    stat('DFlash2 接受率',load.dflash2===false?'未启用':ratio(s.accepted,s.proposed)+' · '+fmt(s.accepted)+' / '+fmt(s.proposed),s.accepted/s.proposed)+
+    stat('词嵌入',load.embedding==='host'?'内存':load.embedding==='device'?'显存':'—')+
+    stat('KV 缓存',fmt((r.result?.kv_bytes ?? load.kv_bytes)/1048576,1)+' MiB');
+}
+function renderPlot(r) {
+  const b=r.blocks ?? [], last=b.at(-1);
+  $('chunks').hidden=!b.length;
+  $('progress').textContent=last?'进度 '+fmt(last.end)+' / '+fmt(r.prompt)+' tokens':'';
+  $('range').textContent='';
+  if (!last) {
+    $('plot').textContent=r.key?'此请求没有分块记录':'等待 Prefill 数据';
+    return;
+  }
+  const w=Math.max(236,$('plot').clientWidth), h=196;
+  const max=b.reduce((m,v)=>Math.max(m,v.tps),0);
+  const x=v=>48+(w-76)*(v.end-b[0].start)/(last.end-b[0].start);
+  const y=v=>h-28-146*v.tps/max;
+  const coords=b.map(v=>x(v)+','+y(v)).join(' ');
+  let svg='<svg role="img" aria-label="分块速度随输入 token 位置变化" viewBox="0 0 '+w+' '+h+'">';
+  for (let i=0;i<=4;i++) {
+    const top=h-28-i*36.5;
+    svg+='<path d="M48 '+top+'H'+(w-28)+'" stroke="#dce4e5" stroke-dasharray="4 3"/><text x="40" y="'+(top+4)+'" text-anchor="end">'+fmt(max*i/4)+'</text>';
+  }
+  svg+='<polygon fill="#ddf5ef" fill-opacity=".72" points="'+x(b[0])+',168 '+coords+' '+x(last)+',168"/>'+
+    '<polyline fill="none" stroke="#007569" stroke-width="2.5" points="'+coords+'"/>';
+  for (const v of b.length*9>w-76?[last]:b) svg+='<circle cx="'+x(v)+'" cy="'+y(v)+'" r="4"><title>'+fmt(v.end)+' tokens · '+fmt(v.tps,2)+' tok/s</title></circle>';
+  $('plot').innerHTML=svg+'<text x="48" y="190">'+fmt(b[0].start)+'</text><text x="'+(w-28)+'" y="190" text-anchor="end">'+fmt(last.end)+' tokens</text></svg>';
+  $('range').textContent=fmt(b.length)+' 块 · 最新 '+fmt(last.tps,2)+' tok/s · 峰值 '+fmt(max,2)+' tok/s';
+  if ($('chunks').open) $('blocks').innerHTML=b.map(v=>'<tr><td>'+fmt(v.start)+' – '+fmt(v.end)+'</td><td>'+time(v.elapsed_us)+'</td><td>'+fmt(v.tps,2)+'</td></tr>').join('');
+}
+function render() {
+  const {rows,load}=summarize(snapshot.events);
+  const r=rows.find(row=>row.key===selected) ?? rows[0] ?? {};
+  if (selected && selected!==r.key) followLatest();
+  renderMetrics(r,r.load ?? load);
+  renderHardware(r,r.load ?? load);
+  renderPlot(r);
+  renderStages(r.result);
+  $('count').textContent='· '+fmt(rows.length);
+  $('follow').disabled=!rows.length;
+  const focus=document.activeElement?.dataset?.key;
+  $('requests').innerHTML=rows.map(row=>{
+    const q=row.result ?? {}, d=row.delivery, active=row===r;
+    return '<tr class="'+(active?'active':'')+'"><td><button data-key="'+row.key+'" aria-pressed="'+active+'">#'+row.id+'</button></td><td class="'+(row.status==='错误'?'error':'')+'">'+row.status+'</td>'+
+      [fmt(row.prompt),fmt(q.output_tokens),(row.estimated?'估算 ':row.partial?'部分 ':'')+fmt(row.rate,2),fmt(d.decode_tps,2),time(d.ttft_us),time(d.p95_us),time(q.total_us)].map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+  }).join('') || '<tr><td colspan="9">暂无请求</td></tr>';
+  if (focus) document.querySelector('[data-key="'+focus+'"]')?.focus({preventScroll:true});
+}
+function followLatest(){selected=undefined; $('follow').checked=true}
+$('requests').onclick=e=>{
+  const button=e.target.closest('tr')?.querySelector('button');
+  if (!button) return;
+  selected=button.dataset.key;
+  $('follow').checked=false;
+  render();
+};
+$('follow').onchange=()=>{
+  selected=$('follow').checked?undefined:$('requests').querySelector('button')?.dataset.key;
+  render();
+};
+$('chunks').ontoggle=()=>{if ($('chunks').open) render()};
+$('phase').onchange=render;
+window.onresize=render;
+function status(label,live=false) {
+  $('state').textContent=label;
+  $('state').classList.toggle('live',live);
+  $('pause').textContent=source?'返回实时':paused?'继续刷新':'暂停刷新';
+}
+async function refresh() {
+  if (paused || source || pending) return;
+  const controller=new AbortController();
+  pending=controller;
+  const timeout=setTimeout(()=>controller.abort(),9000);
+  try {
+    const response=await fetch('/profile.json',{cache:'no-store',signal:controller.signal});
+    if (!response.ok) throw new Error('HTTP '+response.status);
+    const data=await response.json();
+    if (!Array.isArray(data?.events)) throw new Error('缺少 events');
+    if (pending!==controller) return;
+    snapshot=data;
+    status(data.online?'实时 · 3 秒刷新':'设备离线',data.online);
+    $('stamp').textContent=data.updated?new Date(data.updated).toLocaleTimeString('zh-CN'):'';
+    $('notice').textContent='';
+    render();
+  } catch (err) {
+    if (pending!==controller) return;
+    status('连接中断');
+    $('notice').textContent='读取 /profile.json 失败，3 秒后重试。可导入 JSONL 查看。';
+  } finally {
+    clearTimeout(timeout);
+    if (pending===controller) pending=undefined;
+  }
+}
+function stop(){pending?.abort(); pending=undefined}
+$('pause').onclick=()=>{
+  stop();
+  if (source) {source=''; snapshot={events:[]}; followLatest(); render(); paused=false}
+  else paused=!paused;
+  status(paused?'已暂停':'连接中');
+  if (!paused) refresh();
+};
+$('open').onclick=()=>$('file').click();
+$('file').onchange=async()=>{
+  const file=$('file').files[0];
+  if (!file) return;
+  $('file').value='';
+  try {
+    const events=[];
+    let invalid=0;
+    for (const line of (await file.text()).split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const event=JSON.parse(line);
+        if (['glimmer.load','glimmer.request','glimmer.prefill'].includes(event?.event)) events.push(event);
+      } catch {invalid++}
+    }
+    if (!events.length) throw new Error('无 Glimmer 事件');
+    stop();
+    source=file.name;
+    snapshot={events};
+    followLatest();
+    status('本地日志');
+    $('stamp').textContent=source;
+    $('notice').textContent=invalid?'已跳过 '+invalid+' 行非 JSON 内容':'';
+    render();
+  } catch {
+    $('notice').textContent='无法读取日志，请选择包含 Glimmer 性能事件的 JSONL 文件。';
+  }
+};
+render();
+if (location.protocol==='file:') {
+  $('pause').hidden=true;
+  status('本地模式');
+} else {
+  refresh();
+  setInterval(refresh,3000);
+}
+</script>
+</html>

@@ -10,12 +10,12 @@
 //! default 0 = disabled), `dflash2ModelDir` (DFlash2 draft checkpoint dir;
 //! defaults to `<model_dir>/dflash2` when present), `disableDflash2`
 //! (boolean; conflicts with an explicit draft dir), and `dflash2DenseQuant`
-//! (`none|w8|w4`). Unknown keys and malformed values fail closed.
+//! (`auto|none|w8|w4`), `embeddingPlacement` (`auto|host|device`). Unknown keys and malformed values fail closed.
 
 use std::path::{Path, PathBuf};
 
 use crate::GlimmerWeightQuant;
-use crate::dflash2::default_dflash2_sidecar_dir;
+
 use crate::engine::{DEFAULT_PREFILL_CHUNK_TOKENS, GlimmerEngineConfig};
 use crate::kv_quant::GlimmerKvQuant;
 use kestrel_dflash2::DraftDenseQuant;
@@ -33,13 +33,67 @@ pub(super) struct BaseCreateConfig<'a> {
     pub(super) model_dir: &'a Path,
 }
 
+pub(super) struct EngineOptions {
+    pub(super) startup: crate::engine::startup::Startup,
+    pub(super) config: GlimmerEngineConfig,
+    pub(super) mlp: crate::engine::MlpPolicy,
+    pub(super) lookup: Option<usize>,
+    pub(super) profile: crate::engine::profile::Mode,
+}
 pub(super) fn parse_engine_config(
     base: BaseCreateConfig<'_>,
     options_json: &[u8],
-) -> Result<(GlimmerEngineConfig, bool), String> {
+) -> Result<EngineOptions, String> {
+    with_environment(base, options_json, |key| std::env::var_os(key))
+}
+
+fn with_environment(
+    base: BaseCreateConfig<'_>,
+    options_json: &[u8],
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<EngineOptions, String> {
+    let mut options = parse_options_object(options_json)?;
+    for (key, name) in [
+        ("vision", "KESTREL_GLIMMER_VISION"),
+        ("embeddingPlacement", "KESTREL_GLIMMER_EMBEDDING_PLACEMENT"),
+        ("dflash2DenseQuant", "KESTREL_DFLASH2_DENSE_QUANT"),
+        ("dflash2ModelDir", "KESTREL_DFLASH2_MODEL_DIR"),
+        ("prefillChunkTokens", "KESTREL_GLIMMER_PREFILL_CHUNK_TOKENS"),
+        ("vramReserveBytes", "KESTREL_GLIMMER_VRAM_RESERVE_BYTES"),
+    ] {
+        if options.contains_key(key) {
+            continue;
+        }
+        if key.starts_with("dflash2")
+            && options
+                .get("disableDflash2")
+                .map(|v| bool_option("disableDflash2", v))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(value) = env(name) {
+            let text = value
+                .into_string()
+                .map_err(|_| format!("{name} must be UTF-8"))?;
+            options.insert(key.to_owned(), Value::String(text));
+        }
+    }
+    parse_options(base, options)
+}
+
+fn parse_options(
+    base: BaseCreateConfig<'_>,
+    options: Map<String, Value>,
+) -> Result<EngineOptions, String> {
+    let mut text_only = false;
+    let mut embedding = crate::engine::startup::EmbeddingPlacement::Auto;
     let mut stream_mlp = false;
+    let mut profile = crate::engine::profile::Mode::Off;
+    let mut lookup = None;
     let mut ram_limit = None;
-    let options = parse_options_object(options_json)?;
+
     let mut dense_quant: Option<GlimmerWeightQuant> = None;
     let mut kv_quant: Option<GlimmerKvQuant> = None;
     let mut prefill_chunk_tokens: Option<usize> = None;
@@ -50,6 +104,15 @@ pub(super) fn parse_engine_config(
     let mut dflash2_dense_quant: Option<DraftDenseQuant> = None;
     for (key, value) in &options {
         match key.as_str() {
+            "vision" => text_only = !bool_option(key, value)?,
+            "embeddingPlacement" => {
+                embedding =
+                    crate::engine::startup::EmbeddingPlacement::parse(&string_option(key, value)?)?
+            }
+            "profile" => {
+                profile = crate::engine::profile::Mode::parse(&string_option(key, value)?)?
+            }
+            "promptLookupTokens" => lookup = Some(usize_option(key, value)?),
             "streamMlp" => stream_mlp = bool_option(key, value)?,
             "tierRamMb" | "tierSsdMb" => {
                 let bytes = u64_option(key, value)?
@@ -91,6 +154,9 @@ pub(super) fn parse_engine_config(
             }
             "dflash2DenseQuant" => {
                 let text = string_option(key, value)?;
+                if text.trim().eq_ignore_ascii_case("auto") {
+                    continue;
+                }
                 let parsed =
                     DraftDenseQuant::parse(&text).map_err(|message| format!("{key}: {message}"))?;
                 dflash2_dense_quant = Some(parsed);
@@ -103,26 +169,22 @@ pub(super) fn parse_engine_config(
     if prefill_chunk_tokens == Some(0) {
         return Err("prefillChunkTokens must be positive".to_string());
     }
-    if disable_dflash2 == Some(true) && dflash2_model_dir.is_some() {
-        return Err("disableDflash2 cannot be combined with dflash2ModelDir".to_string());
-    }
-    let resolved_dflash2_dir = if disable_dflash2 == Some(true) {
-        None
-    } else if let Some(dir) = dflash2_model_dir {
-        Some(dir)
-    } else {
-        default_dflash2_sidecar_dir(base.model_dir)
-    };
-    if let Some(limit) = ram_limit {
-        let resolved = crate::prefix::resolve_prefix_cache_bytes(prefix_cache_bytes)
-            .map_err(|e| e.to_string())?;
-        if resolved > limit {
-            return Err("prefixCacheMb exceeds tierRamMb".into());
-        }
-        prefix_cache_bytes = Some(resolved);
-    }
-    Ok((
-        GlimmerEngineConfig {
+    let resolved_dflash2_dir = crate::dflash2::resolve_draft_dir(
+        base.model_dir,
+        dflash2_model_dir.as_deref(),
+        disable_dflash2.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())?;
+    let host_bytes = cache_bytes(ram_limit, &mut prefix_cache_bytes)?;
+    Ok(EngineOptions {
+        startup: crate::engine::startup::Startup {
+            embedding,
+            auto_ram: ram_limit.is_none(),
+            text_only,
+            auto_reserve: vram_reserve_bytes.is_none(),
+            auto_chunk: prefill_chunk_tokens.is_none(),
+        },
+        config: GlimmerEngineConfig {
             max_context: base.max_context,
             max_sequences: base.max_sequences,
             block_size: base.block_size,
@@ -138,8 +200,22 @@ pub(super) fn parse_engine_config(
             disable_dflash2: disable_dflash2.unwrap_or(false),
             dflash2_dense_quant,
         },
-        stream_mlp,
-    ))
+        mlp: crate::engine::MlpPolicy {
+            force_stream: stream_mlp,
+            host_bytes,
+        },
+        lookup,
+        profile,
+    })
+}
+
+fn cache_bytes(limit: Option<u64>, prefix: &mut Option<u64>) -> Result<u64, String> {
+    let Some(limit) = limit else { return Ok(0) };
+    let resolved = crate::prefix::resolve_prefix_cache_bytes(*prefix).map_err(|e| e.to_string())?;
+    *prefix = Some(resolved);
+    limit
+        .checked_sub(resolved)
+        .ok_or_else(|| "prefixCacheMb exceeds tierRamMb".into())
 }
 
 fn parse_options_object(options_json: &[u8]) -> Result<Map<String, Value>, String> {
@@ -221,9 +297,15 @@ mod tests {
 
     use super::{
         BaseCreateConfig, DEFAULT_POST_LOAD_VRAM_RESERVE_BYTES, DEFAULT_PREFILL_CHUNK_TOKENS, MIB,
-        parse_engine_config,
+        with_environment,
     };
 
+    fn parse_engine_config(
+        base: BaseCreateConfig<'_>,
+        json: &[u8],
+    ) -> Result<super::EngineOptions, String> {
+        with_environment(base, json, |_| None)
+    }
     fn base() -> BaseCreateConfig<'static> {
         BaseCreateConfig {
             max_context: 128,
@@ -236,7 +318,45 @@ mod tests {
     }
 
     fn parse(json: &str) -> Result<crate::engine::GlimmerEngineConfig, String> {
-        parse_engine_config(base(), json.as_bytes()).map(|pair| pair.0)
+        parse_engine_config(base(), json.as_bytes()).map(|opts| opts.config)
+    }
+
+    #[test]
+    fn text_only_is_explicit_and_rejects_malformed_values() {
+        assert!(
+            !parse_engine_config(base(), b"{}")
+                .unwrap()
+                .startup
+                .text_only
+        );
+        assert!(
+            parse_engine_config(base(), br#"{"vision":false}"#)
+                .unwrap()
+                .startup
+                .text_only
+        );
+        assert!(parse(r#"{"vision":"maybe"}"#).is_err());
+    }
+
+    #[test]
+    fn profiling_is_opt_in_and_unknown_levels_fail() {
+        for mode in ["off", "summary", "stages"] {
+            assert!(parse(&format!(r#"{{"profile":"{mode}"}}"#)).is_ok());
+        }
+        assert!(parse(r#"{"profile":"trace-all"}"#).is_err());
+        assert!(parse(r#"{"profile":1}"#).is_err());
+    }
+    #[test]
+    fn prefix_and_host_mlp_share_one_explicit_ram_limit() {
+        for (json, expected) in [
+            (r#"{}"#, 0),
+            (r#"{"tierRamMb":3,"prefixCacheMb":2}"#, MIB),
+            (r#"{"tierRamMb":3,"prefixCacheMb":3}"#, 0),
+        ] {
+            let policy = parse_engine_config(base(), json.as_bytes()).unwrap().mlp;
+            assert_eq!(policy.host_bytes, expected);
+        }
+        assert!(parse(r#"{"tierRamMb":1,"prefixCacheMb":2}"#).is_err());
     }
 
     #[test]
@@ -259,7 +379,9 @@ mod tests {
         assert!(!config.disable_dflash2);
         assert_eq!(config.dflash2_dense_quant, None);
         assert_eq!(
-            parse_engine_config(base(), b"").expect("empty bytes").0,
+            parse_engine_config(base(), b"")
+                .expect("empty bytes")
+                .config,
             config
         );
     }
@@ -335,7 +457,7 @@ mod tests {
             b"{}",
         )
         .expect("auto sidecar")
-        .0;
+        .config;
         assert_eq!(parsed.dflash2_model_dir, Some(sidecar.clone()));
         let disabled = parse_engine_config(
             BaseCreateConfig {
@@ -349,7 +471,7 @@ mod tests {
             br#"{"disableDflash2": true}"#,
         )
         .expect("disabled auto sidecar")
-        .0;
+        .config;
         assert!(disabled.dflash2_model_dir.is_none());
         assert!(disabled.disable_dflash2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -394,5 +516,39 @@ mod tests {
             let error = parse(json).expect_err("invalid options must fail");
             assert!(error.contains(needle), "{json}: {error}");
         }
+    }
+
+    #[test]
+    fn startup_overrides_environment_including_explicit_auto_and_zero() {
+        use crate::engine::startup::EmbeddingPlacement;
+        let env = |key: &str| {
+            Some(std::ffi::OsString::from(match key {
+                "KESTREL_GLIMMER_EMBEDDING_PLACEMENT" => "host",
+                "KESTREL_DFLASH2_DENSE_QUANT" => "w4",
+                "KESTREL_GLIMMER_VRAM_RESERVE_BYTES" => "999",
+                "KESTREL_DFLASH2_MODEL_DIR" => "assistant",
+                _ => return None,
+            }))
+        };
+        let parse = |json: &[u8]| super::with_environment(base(), json, env);
+        let inherited = parse(b"{}").unwrap();
+        assert_eq!(inherited.startup.embedding, EmbeddingPlacement::Host);
+        assert_eq!(
+            inherited.config.dflash2_dense_quant,
+            Some(DraftDenseQuant::W4)
+        );
+        assert_eq!(inherited.config.post_load_vram_reserve_bytes, 999);
+        assert_eq!(
+            inherited.config.dflash2_model_dir.as_deref(),
+            Some(Path::new("assistant"))
+        );
+        let explicit=parse(br#"{"embeddingPlacement":"device","dflash2DenseQuant":"auto","vramReserveBytes":0,"disableDflash2":true,"tierRamMb":0}"#).unwrap();
+        assert_eq!(explicit.startup.embedding, EmbeddingPlacement::Device);
+        assert!(explicit.config.dflash2_dense_quant.is_none());
+        assert!(explicit.config.dflash2_model_dir.is_none());
+        assert_eq!(explicit.config.post_load_vram_reserve_bytes, 0);
+        assert!(!explicit.startup.auto_reserve);
+        assert!(!explicit.startup.auto_ram);
+        assert!(parse(br#"{"embeddingPlacement":"bad"}"#).is_err());
     }
 }

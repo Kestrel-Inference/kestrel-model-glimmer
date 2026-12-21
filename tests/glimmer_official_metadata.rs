@@ -218,10 +218,17 @@ fn glimmer_official_metadata_protocol_and_package_parity() {
     assert!(info.stop_token_ids.contains(&EOS_ID));
     assert!(info.stop_token_ids.contains(&EOT_ID));
     assert!(info.stop_strings.is_empty());
-    assert_eq!(
-        info.capabilities,
-        vec!["tokenizer", "chat", "tools", "reasoning", "streaming"]
-    );
+    let mut expected = vec!["tokenizer", "chat", "tools", "reasoning", "streaming"];
+    // The official full checkpoint also ships the vision tower. Metadata-only
+    // fixtures can render media plans but cannot execute vision inference.
+    let has_weights = std::fs::read_dir(&dir)
+        .expect("list official checkpoint")
+        .map(|entry| entry.expect("checkpoint entry").path())
+        .any(|path| path.extension().is_some_and(|ext| ext == "safetensors") && path.is_file());
+    if has_weights {
+        expected.push("vision");
+    }
+    assert_eq!(info.capabilities, expected);
     let tokenizer_eos = protocol.tokenizer().eos_token_ids();
     assert!(tokenizer_eos.contains(&EOS_ID));
     assert!(tokenizer_eos.contains(&EOT_ID));

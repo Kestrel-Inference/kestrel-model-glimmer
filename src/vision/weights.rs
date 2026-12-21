@@ -6,8 +6,8 @@
 //!
 //! Official vision tensors live under `model.vision_tower.*` and
 //! `model.vision_adapter.*` / `model.vision_projection.weight`. Vision weights
-//! load densely in the compute dtype (F32/F16/BF16 source -> compute dtype);
-//! quantized vision source formats fail closed. The learned position table is
+//! use dense compute storage. Linear projections also accept NVFP4 and
+//! scaled FP8 sources. Vectors remain dense. The learned position table is
 //! kept on the host for interpolation.
 
 use std::path::Path;
@@ -200,10 +200,21 @@ impl VisionLoader<'_> {
     }
 
     fn load_matrix(&self, name: &str, shape: &[u64]) -> Result<PreparedWeight, ModelError> {
-        self.reject_quantized(name)?;
-        self.verify_shape(name, shape)?;
-        self.check_dense_dtype(name)?;
-        let values = self.reader.read_f32(name).map_err(weight_error)?;
+        let values = match crate::weights::read_vision_quant(
+            self.ctx,
+            self.reader,
+            self.compute_dtype,
+            name,
+            shape,
+        )? {
+            Some(values) => values,
+            None => {
+                self.reject_quantized(name)?;
+                self.verify_shape(name, shape)?;
+                self.check_dense_dtype(name)?;
+                self.reader.read_f32(name).map_err(weight_error)?
+            }
+        };
         let bytes = encode_f32_values(&values, self.compute_dtype)
             .map_err(|error| we(format!("failed to encode vision weight '{name}': {error}")))?;
         let view = WeightView::host(self.compute_dtype, shape, &bytes)
@@ -288,20 +299,7 @@ pub fn load_vision_runtime(
         &[hidden_u64, patch_dim as u64],
     )?;
     loader.reject_unexpected_bias(&format!("{VISION_PREFIX}.patch_embedder.patch_embedding"))?;
-    let pos_name = format!("{VISION_PREFIX}.patch_embedder.position_embedding_table.weight");
-    let pos_rows = vision
-        .pos_emb_height
-        .checked_mul(vision.pos_emb_width)
-        .ok_or_else(|| ModelError::Config("vision position table rows overflow".to_string()))?;
-    loader.reject_quantized(&pos_name)?;
-    loader.verify_shape(&pos_name, &[pos_rows as u64, hidden_u64])?;
-    loader.check_dense_dtype(&pos_name)?;
-    let position_table = reader.read_f32(&pos_name).map_err(weight_error)?;
-    if position_table.iter().any(|value| !value.is_finite()) {
-        return Err(we(format!(
-            "vision position table '{pos_name}' contains non-finite values"
-        )));
-    }
+    let position_table = loader.position_table(vision, hidden_u64)?;
     let ln_pre_weight = loader.load_vector(
         stream,
         &format!("{VISION_PREFIX}.ln_pre.weight"),
@@ -323,68 +321,12 @@ pub fn load_vision_runtime(
         &[hidden_u64],
     )?;
 
-    let mut layers = Vec::with_capacity(vision.num_hidden_layers);
-    for layer_index in 0..vision.num_hidden_layers {
-        let base = format!("{VISION_PREFIX}.layers.{layer_index}");
-        let norm1_base = format!("{base}.norm1");
-        let norm2_base = format!("{base}.norm2");
-        let attn_base = format!("{base}.attn");
-        let mlp_base = format!("{base}.mlp");
-        let norm1_weight =
-            loader.load_vector(stream, &format!("{norm1_base}.weight"), &[hidden_u64])?;
-        let norm1_bias = loader.require_bias(stream, &norm1_base, hidden_u64)?;
-        let norm2_weight =
-            loader.load_vector(stream, &format!("{norm2_base}.weight"), &[hidden_u64])?;
-        let norm2_bias = loader.require_bias(stream, &norm2_base, hidden_u64)?;
-        let q_proj = loader.load_matrix(
-            &format!("{attn_base}.q_proj.weight"),
-            &[hidden_u64, hidden_u64],
-        )?;
-        let q_bias = loader.require_bias(stream, &format!("{attn_base}.q_proj"), hidden_u64)?;
-        let k_proj = loader.load_matrix(
-            &format!("{attn_base}.k_proj.weight"),
-            &[hidden_u64, hidden_u64],
-        )?;
-        let k_bias = loader.require_bias(stream, &format!("{attn_base}.k_proj"), hidden_u64)?;
-        let v_proj = loader.load_matrix(
-            &format!("{attn_base}.v_proj.weight"),
-            &[hidden_u64, hidden_u64],
-        )?;
-        let v_bias = loader.require_bias(stream, &format!("{attn_base}.v_proj"), hidden_u64)?;
-        let proj = loader.load_matrix(
-            &format!("{attn_base}.proj.weight"),
-            &[hidden_u64, hidden_u64],
-        )?;
-        let proj_bias = loader.require_bias(stream, &format!("{attn_base}.proj"), hidden_u64)?;
-        let fc1 = loader.load_matrix(
-            &format!("{mlp_base}.fc1.weight"),
-            &[intermediate_u64, hidden_u64],
-        )?;
-        let fc1_bias = loader.require_bias(stream, &format!("{mlp_base}.fc1"), intermediate_u64)?;
-        let fc2 = loader.load_matrix(
-            &format!("{mlp_base}.fc2.weight"),
-            &[hidden_u64, intermediate_u64],
-        )?;
-        let fc2_bias = loader.require_bias(stream, &format!("{mlp_base}.fc2"), hidden_u64)?;
-        layers.push(VisionLayerWeights {
-            norm1_weight,
-            norm1_bias,
-            norm2_weight,
-            norm2_bias,
-            q_proj,
-            q_bias,
-            k_proj,
-            k_bias,
-            v_proj,
-            v_bias,
-            proj,
-            proj_bias,
-            fc1,
-            fc1_bias,
-            fc2,
-            fc2_bias,
-        });
-    }
+    let layers = loader.layers(
+        stream,
+        vision.num_hidden_layers,
+        hidden_u64,
+        intermediate_u64,
+    )?;
     let adapter_fc1_base = "model.vision_adapter.fc1";
     let adapter_fc2_base = "model.vision_adapter.fc2";
     let projection_base = "model.vision_projection";
@@ -443,6 +385,103 @@ pub fn load_vision_runtime(
         compute_dtype,
         elem_size,
     )))
+}
+
+impl VisionLoader<'_> {
+    fn layers(
+        &self,
+        stream: &Stream,
+        count: usize,
+        hidden_u64: u64,
+        intermediate_u64: u64,
+    ) -> Result<Vec<VisionLayerWeights>, ModelError> {
+        let mut layers = Vec::with_capacity(count);
+        for layer_index in 0..count {
+            let base = format!("{VISION_PREFIX}.layers.{layer_index}");
+            let norm1_base = format!("{base}.norm1");
+            let norm2_base = format!("{base}.norm2");
+            let attn_base = format!("{base}.attn");
+            let mlp_base = format!("{base}.mlp");
+            let norm1_weight =
+                self.load_vector(stream, &format!("{norm1_base}.weight"), &[hidden_u64])?;
+            let norm1_bias = self.require_bias(stream, &norm1_base, hidden_u64)?;
+            let norm2_weight =
+                self.load_vector(stream, &format!("{norm2_base}.weight"), &[hidden_u64])?;
+            let norm2_bias = self.require_bias(stream, &norm2_base, hidden_u64)?;
+            let q_proj = self.load_matrix(
+                &format!("{attn_base}.q_proj.weight"),
+                &[hidden_u64, hidden_u64],
+            )?;
+            let q_bias = self.require_bias(stream, &format!("{attn_base}.q_proj"), hidden_u64)?;
+            let k_proj = self.load_matrix(
+                &format!("{attn_base}.k_proj.weight"),
+                &[hidden_u64, hidden_u64],
+            )?;
+            let k_bias = self.require_bias(stream, &format!("{attn_base}.k_proj"), hidden_u64)?;
+            let v_proj = self.load_matrix(
+                &format!("{attn_base}.v_proj.weight"),
+                &[hidden_u64, hidden_u64],
+            )?;
+            let v_bias = self.require_bias(stream, &format!("{attn_base}.v_proj"), hidden_u64)?;
+            let proj = self.load_matrix(
+                &format!("{attn_base}.proj.weight"),
+                &[hidden_u64, hidden_u64],
+            )?;
+            let proj_bias = self.require_bias(stream, &format!("{attn_base}.proj"), hidden_u64)?;
+            let fc1 = self.load_matrix(
+                &format!("{mlp_base}.fc1.weight"),
+                &[intermediate_u64, hidden_u64],
+            )?;
+            let fc1_bias =
+                self.require_bias(stream, &format!("{mlp_base}.fc1"), intermediate_u64)?;
+            let fc2 = self.load_matrix(
+                &format!("{mlp_base}.fc2.weight"),
+                &[hidden_u64, intermediate_u64],
+            )?;
+            let fc2_bias = self.require_bias(stream, &format!("{mlp_base}.fc2"), hidden_u64)?;
+            layers.push(VisionLayerWeights {
+                norm1_weight,
+                norm1_bias,
+                norm2_weight,
+                norm2_bias,
+                q_proj,
+                q_bias,
+                k_proj,
+                k_bias,
+                v_proj,
+                v_bias,
+                proj,
+                proj_bias,
+                fc1,
+                fc1_bias,
+                fc2,
+                fc2_bias,
+            });
+        }
+        Ok(layers)
+    }
+
+    fn position_table(
+        &self,
+        vision: &GlimmerVisionConfig,
+        hidden_u64: u64,
+    ) -> Result<Vec<f32>, ModelError> {
+        let pos_name = format!("{VISION_PREFIX}.patch_embedder.position_embedding_table.weight");
+        let pos_rows = vision
+            .pos_emb_height
+            .checked_mul(vision.pos_emb_width)
+            .ok_or_else(|| ModelError::Config("vision position table rows overflow".to_string()))?;
+        self.reject_quantized(&pos_name)?;
+        self.verify_shape(&pos_name, &[pos_rows as u64, hidden_u64])?;
+        self.check_dense_dtype(&pos_name)?;
+        let position_table = self.reader.read_f32(&pos_name).map_err(weight_error)?;
+        if position_table.iter().any(|value| !value.is_finite()) {
+            return Err(we(format!(
+                "vision position table '{pos_name}' contains non-finite values"
+            )));
+        }
+        Ok(position_table)
+    }
 }
 
 fn add_elements(total: &mut u64, count: u64) -> Result<(), ModelError> {

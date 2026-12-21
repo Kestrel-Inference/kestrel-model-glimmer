@@ -17,27 +17,24 @@ use kestrel_models::device;
 use kestrel_models::error::{backend_error, weight_error};
 use kestrel_weights::{decode_to_f32, encode_f32_values};
 
-use crate::forward::{AttentionMetadata, ForwardEnv, Workspace, dense_view};
+use super::{ForwardEnv, Workspace, attention::AttentionMetadata, dense_view};
 use crate::weights::GlimmerLayerWeights;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-)]
-pub(crate) fn run_quant_attention(
+pub(super) fn run_quant_attention(
     env: &ForwardEnv<'_>,
     layer: &GlimmerLayerWeights,
     ws: &Workspace,
     metadata: &AttentionMetadata<'_>,
-    write_slots: &Buffer,
-    tokens: u64,
-    cache_blocks: u64,
-    num_q_heads: u64,
-    num_kv_heads: u64,
-    head_dim: u64,
-    sliding_window: i32,
     quant_kind: u32,
 ) -> Result<(), ModelError> {
+    let config = &env.config.text;
+    let num_q_heads = config.num_attention_heads as u64;
+    let num_kv_heads = config.num_key_value_heads as u64;
+    let head_dim = config.head_dim as u64;
+    let tokens = metadata.tokens;
+    let cache_blocks = metadata.cache_blocks;
+    let write_slots = metadata.write_slots;
+    let sliding_window = metadata.sliding_window;
     let ops = env.ops.ok_or_else(|| {
         ModelError::Backend("glimmer.ops extension is required for quantized KV".to_string())
     })?;
@@ -108,7 +105,7 @@ pub(crate) fn run_quant_attention(
     .map_err(backend_error)
 }
 
-pub(crate) fn apply_logit_softcap(
+pub(super) fn apply_logit_softcap(
     env: &ForwardEnv<'_>,
     input: &Buffer,
     output: &Buffer,
@@ -154,7 +151,7 @@ pub(crate) fn apply_logit_softcap(
         .map_err(backend_error)
 }
 
-pub(crate) fn softcap_host_values(values: &mut [f32], cap: f32, multiplier: f32) {
+pub(super) fn softcap_host_values(values: &mut [f32], cap: f32, multiplier: f32) {
     let cap = f64::from(cap);
     let multiplier = f64::from(multiplier);
     for value in values {

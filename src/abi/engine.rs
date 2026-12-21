@@ -77,7 +77,13 @@ pub(super) unsafe extern "C" fn engine_create(
         Ok(bytes) => bytes,
         Err(status) => return status,
     };
-    let (config, stream_mlp) = match parse_engine_config(
+    let super::options::EngineOptions {
+        config,
+        mlp,
+        startup,
+        lookup,
+        profile,
+    } = match parse_engine_config(
         BaseCreateConfig {
             max_context: raw.max_context as usize,
             max_sequences: raw.max_sequences as usize,
@@ -96,7 +102,14 @@ pub(super) unsafe extern "C" fn engine_create(
         device_index: raw.device_index,
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        GlimmerEngine::load_stages_with_streaming(&[backend], &model_dir, config, stream_mlp)
+        let start = (profile != crate::engine::profile::Mode::Off).then(std::time::Instant::now);
+        let mut engine = GlimmerEngine::load_startup(&[backend], &model_dir, config, mlp, startup)?;
+        if let Some(tokens) = lookup {
+            engine.enable_prompt_lookup(tokens)?;
+            engine.load_lookup_vocabulary(&model_dir)?;
+        }
+        engine.configure_profile(profile, start);
+        Ok(engine)
     }));
     match result {
         Ok(Ok(engine)) => {
@@ -104,7 +117,10 @@ pub(super) unsafe extern "C" fn engine_create(
             unsafe { *engine_out = create_engine_handle(engine) };
             KESTREL_OK
         }
-        Ok(Err(error)) => map_engine_error(&error),
+        Ok(Err(error)) => {
+            crate::engine::profile::load_error(profile, &error);
+            map_engine_error(&error)
+        }
         Err(_) => KESTREL_ERR_INTERNAL,
     }
 }
@@ -429,7 +445,7 @@ fn parse_request(
     }
     let prompt = copy_tokens(raw.prompt, raw.prompt_len)?;
     let stop_tokens = copy_tokens(raw.stop_tokens, raw.stop_len)?;
-    let media = super::helpers::copy_media_items(raw.media, raw.media_count, prompt.len())
+    let media = super::media::copy_media_items(raw.media, raw.media_count, prompt.len())
         .map_err(|_| KESTREL_ERR_INVALID_ARG)?;
     Ok(GenerateRequest {
         prompt,

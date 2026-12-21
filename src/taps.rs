@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use kestrel_backend::{Buffer, Context, Stream};
+use kestrel_backend::Buffer;
 use kestrel_models::ModelError;
 use kestrel_models::device;
 use kestrel_models::error::backend_error;
@@ -54,15 +54,8 @@ pub(crate) fn validate_tap_layers(
 
 /// Copies the post-FFN residual for all packed tokens of the current forward
 /// pass into tap slot `slot` for `layer_idx`, when that layer is captured.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-)]
 pub(crate) fn capture_layer_tap(
-    ctx: &Context,
-    stream: &Stream,
-    elem_size: u64,
-    hidden: u64,
+    env: &crate::forward::ForwardEnv<'_>,
     token_count: u64,
     layer_idx: usize,
     residual: &Buffer,
@@ -71,7 +64,11 @@ pub(crate) fn capture_layer_tap(
     let Some(slot) = taps.slot_for_layer(layer_idx) else {
         return Ok(());
     };
-    let row_bytes = device::checked_mul(hidden, elem_size, "tap row bytes")?;
+    let row_bytes = device::checked_mul(
+        env.config.text.hidden_size as u64,
+        env.elem_size,
+        "tap row bytes",
+    )?;
     let slot_bytes = device::checked_mul(token_count, row_bytes, "tap slot bytes")?;
     if slot_bytes == 0 {
         return Ok(());
@@ -86,7 +83,15 @@ pub(crate) fn capture_layer_tap(
         )));
     }
     let dst_offset = device::checked_mul(slot_u64, slot_bytes, "tap offset")?;
-    ctx.copy_d2d(stream, &taps.buffer, dst_offset, residual, 0, slot_bytes)
+    env.ctx
+        .copy_d2d(
+            env.stream,
+            &taps.buffer,
+            dst_offset,
+            residual,
+            0,
+            slot_bytes,
+        )
         .map_err(backend_error)
 }
 

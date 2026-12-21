@@ -179,7 +179,7 @@ impl GlimmerVisionConfig {
             intermediate_size,
             hidden_act,
             max_position_embeddings,
-            layer_norm_eps: layer_norm_eps as f32,
+            layer_norm_eps: super::compute_value("vision layer_norm_eps", layer_norm_eps)?,
             layer_types,
             rope_theta: rope.theta,
             rope_type: rope.kind,

@@ -31,9 +31,12 @@ use crate::kv_quant::GlimmerKvQuant;
 const LANGUAGE_PREFIX: &str = "model.language_model.";
 const DENSE_QUANT_ENV: &str = "KESTREL_DENSE_QUANT";
 
+mod embedding;
 mod mlp;
+pub(crate) use embedding::Embedding;
 mod quant;
 use mlp::Mlp;
+pub(crate) use quant::{detect_source, read_vision_quant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorSpec {
@@ -196,7 +199,7 @@ pub(crate) struct GlimmerLayerWeights {
 }
 
 pub(crate) struct GlimmerWeights {
-    pub(crate) embed: PreparedWeight,
+    pub(crate) embed: Embedding,
     pub(crate) final_norm: Buffer,
     pub(crate) lm_head: PreparedWeight,
     pub(crate) embed_norm_ones: Buffer,
@@ -218,13 +221,30 @@ pub(crate) struct LoadSettings<'a> {
     pub(crate) kv_quant: GlimmerKvQuant,
 }
 
+pub(crate) fn rotary_caches(
+    ctx: &Context,
+    stream: &Stream,
+    positions: usize,
+    head_dim: usize,
+    thetas: &[f64],
+) -> Result<Vec<Buffer>, ModelError> {
+    thetas
+        .iter()
+        .map(|&theta| {
+            let values = rotary_cache_values(positions, head_dim, theta)?;
+            device::upload_bytes(ctx, stream, &device::f32s_to_ne_bytes(&values))
+        })
+        .collect()
+}
+
 pub(crate) fn load_weights(
     ctx: &Context,
     stream: &Stream,
-    reader: &WeightReader,
+    source: &crate::model::WeightSource<'_>,
     settings: &LoadSettings<'_>,
-    stream_from: Option<&std::sync::Arc<WeightReader>>,
+    embedding_budget: Option<u64>,
 ) -> Result<GlimmerWeights, ModelError> {
+    let reader = source.reader();
     let preparer = MatrixPreparer {
         ctx,
         reader,
@@ -233,7 +253,6 @@ pub(crate) fn load_weights(
     };
     let specs = model_tensor_specs(&settings.config.text);
     let hidden = settings.config.text.hidden_size;
-    let embed = preparer.prepare_matrix(&specs.embed)?;
     let lm_head = preparer.prepare_matrix(&specs.lm_head)?;
     let final_norm = load_vector_weight(
         ctx,
@@ -257,121 +276,18 @@ pub(crate) fn load_weights(
     for (index, theta) in unique_thetas.iter().enumerate() {
         theta_index.insert(theta.to_bits(), index);
     }
-    let mut rope_caches = Vec::with_capacity(unique_thetas.len());
-    for &theta in &unique_thetas {
-        let values =
-            rotary_cache_values(settings.max_context, settings.config.text.head_dim, theta)?;
-        let bytes = device::f32s_to_ne_bytes(&values);
-        rope_caches.push(device::upload_bytes(ctx, stream, &bytes)?);
-    }
+    let rope_caches = rotary_caches(
+        ctx,
+        stream,
+        settings.max_context,
+        settings.config.text.head_dim,
+        &unique_thetas,
+    )?;
 
+    let mut mlps = mlp::MlpLoader::new(source);
     let mut layers = Vec::with_capacity(settings.config.text.num_hidden_layers);
     let mut layer_rope_cache_index = Vec::with_capacity(settings.config.text.num_hidden_layers);
     for (layer_idx, layer_specs) in specs.layers.iter().enumerate() {
-        let input_layernorm = load_vector_weight(
-            ctx,
-            stream,
-            reader,
-            &layer_specs.input_layernorm,
-            settings.compute_dtype,
-            true,
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
-        let post_attention_layernorm = load_vector_weight(
-            ctx,
-            stream,
-            reader,
-            &layer_specs.post_attention_layernorm,
-            settings.compute_dtype,
-            true,
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
-        let pre_feedforward_layernorm = load_vector_weight(
-            ctx,
-            stream,
-            reader,
-            &layer_specs.pre_feedforward_layernorm,
-            settings.compute_dtype,
-            true,
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
-        let post_feedforward_layernorm = load_vector_weight(
-            ctx,
-            stream,
-            reader,
-            &layer_specs.post_feedforward_layernorm,
-            settings.compute_dtype,
-            true,
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
-        let q_proj = preparer
-            .prepare_matrix(&layer_specs.q_proj)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let k_proj = preparer
-            .prepare_matrix(&layer_specs.k_proj)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let v_proj = preparer
-            .prepare_matrix(&layer_specs.v_proj)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let o_proj = preparer
-            .prepare_matrix(&layer_specs.o_proj)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let attn_gate_proj = preparer
-            .prepare_matrix(&layer_specs.attn_gate_proj)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let mlp = Mlp::load(&preparer, layer_specs, stream_from)
-            .map_err(|error| layer_error(layer_idx, error))?;
-        let head_dim = settings.config.text.head_dim;
-        let q_norm = load_constant_vector(
-            ctx,
-            stream,
-            settings.compute_dtype,
-            head_dim,
-            settings.config.text.qk_scale_factor,
-            "q_norm",
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
-        let k_norm =
-            load_constant_vector(ctx, stream, settings.compute_dtype, head_dim, 1.0, "k_norm")
-                .map_err(|error| layer_error(layer_idx, error))?;
-        let cache_blocks = if settings.config.text.layer_types[layer_idx].is_sliding() {
-            let layout = settings.sliding.ok_or_else(|| {
-                ModelError::Config(format!(
-                    "layer {layer_idx}: sliding KV ring layout is missing"
-                ))
-            })?;
-            layout.total_ring_blocks
-        } else {
-            settings.num_kv_blocks
-        };
-        let cache_shape = [
-            cache_blocks as u64,
-            settings.block_size as u64,
-            settings.config.text.num_key_value_heads as u64,
-            head_dim as u64,
-        ];
-        let k_cache = allocate_kv_cache(
-            ctx,
-            settings.kv_quant,
-            settings.elem_size,
-            cache_blocks,
-            settings.block_size,
-            settings.config.text.num_key_value_heads,
-            head_dim,
-            &cache_shape,
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
-        let v_cache = allocate_kv_cache(
-            ctx,
-            settings.kv_quant,
-            settings.elem_size,
-            cache_blocks,
-            settings.block_size,
-            settings.config.text.num_key_value_heads,
-            head_dim,
-            &cache_shape,
-        )
-        .map_err(|error| layer_error(layer_idx, error))?;
         let theta = settings.config.text.layer_rope_theta[layer_idx];
         let cache_index = if theta > 0.0 {
             theta_index.get(&theta.to_bits()).copied()
@@ -383,24 +299,30 @@ pub(crate) fn load_weights(
                 "layer {layer_idx}: missing rotary cache for theta {theta}"
             )));
         }
-        layers.push(GlimmerLayerWeights {
-            input_layernorm,
-            post_attention_layernorm,
-            pre_feedforward_layernorm,
-            post_feedforward_layernorm,
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            attn_gate_proj,
-            mlp,
-            q_norm,
-            k_norm,
-            kv_cache: LayerKvCache { k_cache, v_cache },
-        });
+        layers.push(
+            load_layer(
+                &preparer,
+                stream,
+                settings,
+                layer_idx,
+                layer_specs,
+                &mut mlps,
+            )
+            .map_err(|e| layer_error(layer_idx, e))?,
+        );
         layer_rope_cache_index.push(cache_index);
     }
     stream.sync().map_err(backend_error)?;
+    let embed = Embedding::load(
+        &preparer,
+        &specs.embed,
+        embedding_budget.unwrap_or(mlps.remaining()),
+    )?;
+    if embedding_budget.is_some_and(|budget| budget != embed.cached_bytes()) {
+        return Err(ModelError::Weights(
+            "embedding placement disagrees with planned storage".into(),
+        ));
+    }
     Ok(GlimmerWeights {
         embed,
         final_norm,
@@ -412,6 +334,76 @@ pub(crate) fn load_weights(
     })
 }
 
+fn load_layer(
+    preparer: &MatrixPreparer<'_>,
+    stream: &Stream,
+    settings: &LoadSettings<'_>,
+    layer_idx: usize,
+    layer_specs: &LayerTensorSpecs,
+    mlps: &mut mlp::MlpLoader<'_>,
+) -> Result<GlimmerLayerWeights, ModelError> {
+    let ctx = preparer.ctx;
+    let norm = |spec: &TensorSpec| {
+        load_vector_weight(
+            ctx,
+            stream,
+            preparer.reader,
+            spec,
+            settings.compute_dtype,
+            true,
+        )
+    };
+    let input_layernorm = norm(&layer_specs.input_layernorm)?;
+    let post_attention_layernorm = norm(&layer_specs.post_attention_layernorm)?;
+    let pre_feedforward_layernorm = norm(&layer_specs.pre_feedforward_layernorm)?;
+    let post_feedforward_layernorm = norm(&layer_specs.post_feedforward_layernorm)?;
+    let q_proj = preparer.prepare_matrix(&layer_specs.q_proj)?;
+    let k_proj = preparer.prepare_matrix(&layer_specs.k_proj)?;
+    let v_proj = preparer.prepare_matrix(&layer_specs.v_proj)?;
+    let o_proj = preparer.prepare_matrix(&layer_specs.o_proj)?;
+    let attn_gate_proj = preparer.prepare_matrix(&layer_specs.attn_gate_proj)?;
+    let mlp = mlps.load(preparer, layer_specs, layer_idx)?;
+    let head_dim = settings.config.text.head_dim;
+    let q_norm = load_constant_vector(
+        ctx,
+        stream,
+        settings.compute_dtype,
+        head_dim,
+        settings.config.text.qk_scale_factor,
+        "q_norm",
+    )?;
+    let k_norm =
+        load_constant_vector(ctx, stream, settings.compute_dtype, head_dim, 1.0, "k_norm")?;
+    let cache_blocks = if settings.config.text.layer_types[layer_idx].is_sliding() {
+        let layout = settings.sliding.ok_or_else(|| {
+            ModelError::Config(format!(
+                "layer {layer_idx}: sliding KV ring layout is missing"
+            ))
+        })?;
+        layout.total_ring_blocks
+    } else {
+        settings.num_kv_blocks
+    };
+
+    let k_cache = allocate_kv_cache(ctx, settings, cache_blocks)?;
+    let v_cache = allocate_kv_cache(ctx, settings, cache_blocks)?;
+    Ok(GlimmerLayerWeights {
+        input_layernorm,
+        post_attention_layernorm,
+        pre_feedforward_layernorm,
+        post_feedforward_layernorm,
+        q_proj,
+        k_proj,
+        v_proj,
+        o_proj,
+        attn_gate_proj,
+        mlp,
+        q_norm,
+        k_norm,
+        kv_cache: LayerKvCache { k_cache, v_cache },
+    })
+}
+
 fn layer_error(layer_idx: usize, error: ModelError) -> ModelError {
     match error {
         ModelError::Config(_) | ModelError::Unsupported(_) => error,
@@ -419,20 +411,16 @@ fn layer_error(layer_idx: usize, error: ModelError) -> ModelError {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep tensor geometry and allocation policy explicit during loading"
-)]
 fn allocate_kv_cache(
     ctx: &Context,
-    kv_quant: GlimmerKvQuant,
-    elem_size: u64,
+    settings: &LoadSettings<'_>,
     cache_blocks: usize,
-    block_size: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    dense_shape: &[u64],
 ) -> Result<Buffer, ModelError> {
+    let head_dim = settings.config.text.head_dim;
+    let num_kv_heads = settings.config.text.num_key_value_heads;
+    let block_size = settings.block_size;
+    let elem_size = settings.elem_size;
+    let kv_quant = settings.kv_quant;
     if kv_quant.is_quantized() {
         let bytes = kv_quant.kv_cache_tensor_bytes(
             head_dim,
@@ -443,7 +431,16 @@ fn allocate_kv_cache(
         )?;
         ctx.alloc_buffer(bytes).map_err(backend_error)
     } else {
-        device::alloc_shape(ctx, dense_shape, elem_size)
+        device::alloc_shape(
+            ctx,
+            &[
+                cache_blocks as u64,
+                block_size as u64,
+                num_kv_heads as u64,
+                head_dim as u64,
+            ],
+            elem_size,
+        )
     }
 }
 
@@ -643,7 +640,10 @@ pub(crate) fn rotary_cache_values(
         .try_reserve_exact(total)
         .map_err(|_| ModelError::Backend("failed to allocate rotary cache".to_string()))?;
     values.resize(total, 0.0_f32);
-    let mut inv_freq = Vec::with_capacity(half);
+    let mut inv_freq = Vec::new();
+    inv_freq
+        .try_reserve_exact(half)
+        .map_err(|e| ModelError::Backend(format!("rotary frequencies: {e}")))?;
     for index in 0..half {
         let exponent = -2.0 * index as f64 / head_dim as f64;
         inv_freq.push(rope_theta.powf(exponent));
@@ -654,8 +654,7 @@ pub(crate) fn rotary_cache_values(
         let position_f64 = position as f64;
         for (index, &frequency) in inv_freq.iter().enumerate() {
             let angle = position_f64 * frequency;
-            row[index] = angle.cos() as f32;
-            row[half + index] = angle.sin() as f32;
+            [row[index], row[half + index]] = [angle.cos(), angle.sin()].map(|v| v as f32);
         }
     }
     Ok(values)

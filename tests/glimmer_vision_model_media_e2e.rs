@@ -76,15 +76,17 @@ fn run_model_prefill(
         &context,
         &stream,
         config,
-        &reader,
-        KESTREL_DTYPE_F32,
-        MAX_CONTEXT,
-        BLOCK_SIZE,
-        KV_BLOCKS,
-        1,
-        prefill_chunk_tokens,
-        GlimmerWeightQuant::Dense,
-        GlimmerKvQuant::None,
+        kestrel_model_glimmer::model::WeightSource::Resident(&reader),
+        kestrel_model_glimmer::model::GlimmerLoadConfig {
+            compute_dtype: KESTREL_DTYPE_F32,
+            max_context: MAX_CONTEXT,
+            block_size: BLOCK_SIZE,
+            num_kv_blocks: KV_BLOCKS,
+            max_sequences: 1,
+            prefill_chunk_tokens,
+            quant: GlimmerWeightQuant::Dense,
+            kv_quant: GlimmerKvQuant::None,
+        },
     )
     .expect("load model");
     let vision = model.vision_runtime().expect("vision runtime");

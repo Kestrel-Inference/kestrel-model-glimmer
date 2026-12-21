@@ -288,44 +288,51 @@ impl GlimmerEngine {
         &mut self,
         input: &GlimmerForwardInput<'_>,
     ) -> Result<(), EngineError> {
-        let output = self.forward_decode_last_logits(input)?;
+        let output = self.decode_graph.decode(
+            &self.context,
+            &self.stream,
+            &mut self.model,
+            self.decode_graph_suppressed,
+            input,
+        )?;
         self.validate_single_logits(output)
     }
+}
 
-    fn forward_decode_last_logits(
+impl DecodeGraphRuntime {
+    pub(super) fn decode(
         &mut self,
+        context: &kestrel_backend::Context,
+        stream: &kestrel_backend::Stream,
+        model: &mut crate::model::GlimmerModel,
+        suppressed: bool,
         input: &GlimmerForwardInput<'_>,
     ) -> Result<GlimmerForwardOutput, EngineError> {
-        let graph_allowed = !self.decode_graph_suppressed
-            && self.model.decode_graph_eligible()
-            && self.decode_graph.is_active();
+        let graph_allowed = !suppressed && model.decode_graph_eligible() && self.is_active();
         let graph_geometry = if graph_allowed {
             DecodeGraphGeometry::for_decode_input(input)
         } else {
             None
         };
         if let Some(geometry) = graph_geometry
-            && self.model.workspace_would_grow(
+            && model.workspace_would_grow(
                 geometry.tokens,
                 geometry.num_seqs,
                 geometry.max_blocks_per_seq,
             )
         {
-            self.decode_graph.invalidate();
+            self.invalidate();
         }
-        self.model
-            .prepare_forward_step(&self.context, &self.stream, input)?;
-        let generation = self.model.workspace_generation();
-        self.decode_graph.observe_workspace(generation);
-        let graph_allowed = !self.decode_graph_suppressed
-            && self.model.decode_graph_eligible()
-            && self.decode_graph.is_active();
+        model.prepare_forward_step(context, stream, input)?;
+        let generation = model.workspace_generation();
+        self.observe_workspace(generation);
+        let graph_allowed = !suppressed && model.decode_graph_eligible() && self.is_active();
         let key = if graph_geometry.is_some() && graph_allowed {
             graph_geometry
         } else {
             None
         };
-        let step = key.map_or(DecodeGraphStep::Eager, |key| self.decode_graph.decide(key));
+        let step = key.map_or(DecodeGraphStep::Eager, |key| self.decide(key));
         let mut output = match step {
             DecodeGraphStep::Replay => {
                 let Some(key) = key else {
@@ -334,13 +341,7 @@ impl GlimmerEngine {
                     ));
                 };
                 let launched = {
-                    let Self {
-                        context,
-                        stream,
-                        decode_graph,
-                        ..
-                    } = self;
-                    let Some(graph) = decode_graph.graph(&key) else {
+                    let Some(graph) = self.graph(&key) else {
                         return Err(EngineError::Backend(
                             "Glimmer decode graph cache is inconsistent".to_string(),
                         ));
@@ -349,15 +350,15 @@ impl GlimmerEngine {
                 };
                 match launched {
                     Ok(()) => {
-                        self.decode_graph.note_replay_success();
+                        self.note_replay_success();
                         Some(GlimmerForwardOutput {
-                            logits_dtype: self.model.compute_dtype(),
+                            logits_dtype: model.compute_dtype(),
                             rows: input.seq_lens.len(),
-                            vocab_size: self.model.config().text.vocab_size,
+                            vocab_size: model.config().text.vocab_size,
                         })
                     }
                     Err(_) => {
-                        self.decode_graph.note_replay_failure(key);
+                        self.note_replay_failure(key);
                         None
                     }
                 }
@@ -368,102 +369,74 @@ impl GlimmerEngine {
                         "Glimmer decode graph capture requires decode geometry".to_string(),
                     ));
                 };
-                self.try_capture_decode_step(key)?
+                self.try_capture_decode_step(key, context, stream, model)?
             }
             DecodeGraphStep::Eager => None,
         };
         if output.is_none() {
-            let computed = {
-                let Self {
-                    context,
-                    stream,
-                    model,
-                    ..
-                } = self;
-                model.compute_forward_last_logits(context, stream)?
-            };
+            let computed = model.compute_forward_last_logits(context, stream)?;
             if let Some(key) = key {
-                self.decode_graph.note_warm(key);
+                self.note_warm(key);
             }
             output = Some(computed);
         }
         let output = output
             .ok_or_else(|| EngineError::Backend("Glimmer decode produced no logits".to_string()))?;
-        self.model.finish_forward_step()?;
+        model.finish_forward_step()?;
         Ok(output)
     }
 
     fn try_capture_decode_step(
         &mut self,
         key: DecodeGraphGeometry,
+        context: &kestrel_backend::Context,
+        stream: &kestrel_backend::Stream,
+        model: &mut crate::model::GlimmerModel,
     ) -> Result<Option<GlimmerForwardOutput>, EngineError> {
-        let begin = {
-            let Self {
-                context, stream, ..
-            } = self;
-            context.stream_begin_capture(stream)
-        };
+        let begin = context.stream_begin_capture(stream);
         if let Err(error) = begin {
             if is_unsupported(&error) {
-                self.decode_graph.note_unsupported();
+                self.note_unsupported();
             } else {
-                self.decode_graph.note_capture_failure();
+                self.note_capture_failure();
             }
             return Ok(None);
         }
-        let computed = {
-            let Self {
-                context,
-                stream,
-                model,
-                ..
-            } = self;
-            model.compute_forward_last_logits(context, stream)
-        };
+        let computed = model.compute_forward_last_logits(context, stream);
         match computed {
             Ok(output) => {
-                let ended = {
-                    let Self {
-                        context, stream, ..
-                    } = self;
-                    context.stream_end_capture(stream)
-                };
+                let ended = context.stream_end_capture(stream);
                 let graph = match ended {
                     Ok(graph) => graph,
                     Err(_) => {
-                        let _ = self.stream.sync();
-                        self.decode_graph.note_capture_failure();
+                        let _ = stream.sync();
+                        self.note_capture_failure();
                         return Ok(None);
                     }
                 };
-                match self.context.graph_launch(&self.stream, &graph) {
+                match context.graph_launch(stream, &graph) {
                     Ok(()) => {
-                        self.decode_graph.note_capture_success(key, graph);
+                        self.note_capture_success(key, graph);
                         Ok(Some(output))
                     }
                     Err(_) => {
                         drop(graph);
-                        self.decode_graph.note_capture_failure();
+                        self.note_capture_failure();
                         Ok(None)
                     }
                 }
             }
             Err(_) => {
-                let ended = {
-                    let Self {
-                        context, stream, ..
-                    } = self;
-                    context.stream_end_capture(stream)
-                };
+                let ended = context.stream_end_capture(stream);
                 match ended {
                     Ok(graph) => {
-                        let _ = self.context.graph_destroy(graph);
+                        let _ = context.graph_destroy(graph);
                     }
                     Err(_) => {
-                        let _ = self.stream.sync();
+                        let _ = stream.sync();
                     }
                 }
-                self.decode_graph.note_capture_failure();
+                self.note_capture_failure();
                 Ok(None)
             }
         }

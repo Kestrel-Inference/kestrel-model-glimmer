@@ -25,6 +25,7 @@ pub fn pack_official_patches(
     temporal_patch_size: usize,
     out: &mut Vec<u8>,
 ) -> Result<(usize, usize), String> {
+    super::resize::validate_rgb(image)?;
     if patch_size == 0 || temporal_patch_size == 0 {
         return Err("patch_size and temporal_patch_size must be positive".to_string());
     }
@@ -45,7 +46,7 @@ pub fn pack_official_patches(
         .checked_mul(grid_w)
         .and_then(|patches| patches.checked_mul(patch_dim))
         .ok_or_else(|| "vision packed patch bytes overflow".to_string())?;
-    out.reserve(total);
+    out.try_reserve(total).map_err(|e| e.to_string())?;
     for patch_y in 0..grid_h {
         for patch_x in 0..grid_w {
             let y0 = patch_y * patch_size;

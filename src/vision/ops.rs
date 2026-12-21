@@ -4,7 +4,7 @@
 //! Vision tower scratch allocation and typed op helpers over the generic
 //! `kestrel.vision.ops` extension and generic backend ops.
 
-use kestrel_backend::{Buffer, Context, PreparedWeight, Stream, TensorView};
+use kestrel_backend::{Buffer, Context, Stream, TensorView};
 use kestrel_backend_abi::{KESTREL_DTYPE_F32, KESTREL_DTYPE_INT32, KESTREL_DTYPE_UINT8};
 use kestrel_models::device::{self, AddOp, LinearOp, RmsNormOp};
 use kestrel_models::{ModelError, error::backend_error};
@@ -115,6 +115,32 @@ pub(crate) fn dense<'a>(
     TensorView::dense(buffer, dtype, shape).map_err(backend_error)
 }
 
+pub(super) struct LayerNorm<'a> {
+    pub weight: &'a Buffer,
+    pub bias: &'a Buffer,
+    pub eps: f32,
+}
+#[derive(Clone, Copy)]
+pub(super) struct AttentionShape {
+    pub tokens: u64,
+    pub heads: u64,
+    pub head_dim: u64,
+}
+pub(super) struct Sequences<'a> {
+    pub offsets: &'a Buffer,
+    pub count: u32,
+}
+pub(super) struct MergeGrid<'a> {
+    pub grid_hw: &'a Buffer,
+    pub cu_seqlens: &'a Buffer,
+    pub merge_size: u64,
+}
+pub(super) struct PatchLayout {
+    pub num_patches: u64,
+    pub patch_size: u64,
+    pub temporal_patch_size: u64,
+    pub patch_dim: u64,
+}
 pub(crate) struct VisionExecutor<'a> {
     pub(crate) ctx: &'a Context,
     pub(crate) stream: &'a Stream,
@@ -123,50 +149,18 @@ pub(crate) struct VisionExecutor<'a> {
 }
 
 impl VisionExecutor<'_> {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn linear(
-        &self,
-        input: &Buffer,
-        weight: &PreparedWeight,
-        bias: Option<&Buffer>,
-        out: &Buffer,
-        rows: u64,
-        input_width: u64,
-        output_width: u64,
-    ) -> Result<(), ModelError> {
-        device::gemm(
-            self.ctx,
-            self.stream,
-            self.dtype,
-            &LinearOp {
-                input,
-                weight,
-                bias,
-                out,
-                rows,
-                input_width,
-                output_width,
-            },
-        )
+    pub(super) fn linear(&self, op: LinearOp<'_>) -> Result<(), ModelError> {
+        device::gemm(self.ctx, self.stream, self.dtype, &op)
     }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn layernorm(
+    pub(super) fn layernorm(
         &self,
         input: &Buffer,
-        weight: &Buffer,
-        bias: &Buffer,
+        norm: LayerNorm<'_>,
         out: &Buffer,
         rows: u64,
         cols: u64,
-        eps: f32,
     ) -> Result<(), ModelError> {
+        let LayerNorm { weight, bias, eps } = norm;
         let rows_u32 = device::to_u32(rows, "vision layernorm rows")?;
         let cols_u32 = device::to_u32(cols, "vision layernorm cols")?;
         self.ops
@@ -230,21 +224,19 @@ impl VisionExecutor<'_> {
         )
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn rope_2d(
+    pub(super) fn rope_2d(
         &self,
         q: &Buffer,
         k: &Buffer,
         cos: &Buffer,
         sin: &Buffer,
-        tokens: u64,
-        heads: u64,
-        head_dim: u64,
-        neox: bool,
+        shape: AttentionShape,
     ) -> Result<(), ModelError> {
+        let AttentionShape {
+            tokens,
+            heads,
+            head_dim,
+        } = shape;
         let tokens_u32 = device::to_u32(tokens, "vision rope tokens")?;
         let heads_u32 = device::to_u32(heads, "vision rope heads")?;
         let head_dim_u32 = device::to_u32(head_dim, "vision rope head_dim")?;
@@ -265,28 +257,34 @@ impl VisionExecutor<'_> {
                     num_q_heads: heads_u32,
                     num_kv_heads: heads_u32,
                     head_dim: head_dim_u32,
-                    flags: if neox { 1 } else { 0 },
+                    flags: 1, // Glimmer uses NeoX RoPE.
                 },
             )
             .map_err(backend_error)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn varlen_sdpa(
+    pub(super) fn varlen_sdpa(
         &self,
-        q: &Buffer,
-        k: &Buffer,
-        v: &Buffer,
-        out: &Buffer,
-        cu_seqlens: &Buffer,
-        num_seqs: u32,
-        tokens: u64,
-        heads: u64,
-        head_dim: u64,
+        scratch: &Scratch,
+        seqs: Sequences<'_>,
+        shape: AttentionShape,
     ) -> Result<(), ModelError> {
+        let AttentionShape {
+            tokens,
+            heads,
+            head_dim,
+        } = shape;
+        let Sequences {
+            offsets: cu_seqlens,
+            count: num_seqs,
+        } = seqs;
+        let Scratch {
+            q,
+            k,
+            v,
+            attn_out: out,
+            ..
+        } = scratch;
         let width = heads
             .checked_mul(head_dim)
             .ok_or_else(|| ModelError::Backend("vision attention width overflows".to_string()))?;
@@ -314,10 +312,6 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
     pub(crate) fn row_gather(
         &self,
         src: &Buffer,
@@ -325,7 +319,6 @@ impl VisionExecutor<'_> {
         dst: &Buffer,
         rows: u64,
         cols: u64,
-        zero_negative: bool,
     ) -> Result<(), ModelError> {
         self.ops
             .row_gather(
@@ -335,26 +328,25 @@ impl VisionExecutor<'_> {
                     src: dense(src, self.dtype, &[rows, cols])?,
                     indices: dense(indices, KESTREL_DTYPE_INT32, &[rows])?,
                     dst: dense(dst, self.dtype, &[rows, cols])?,
-                    flags: if zero_negative { 1 } else { 0 },
+                    flags: 0, // Window indices are a permutation.
                 },
             )
             .map_err(backend_error)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn spatial_merge_pixel_shuffle(
+    pub(super) fn spatial_merge_pixel_shuffle(
         &self,
         input: &Buffer,
-        grid_hw: &Buffer,
-        cu_seqlens: &Buffer,
+        grid: MergeGrid<'_>,
         output: &Buffer,
         num_patches: u64,
         hidden_size: u64,
-        merge_size: u64,
     ) -> Result<(), ModelError> {
+        let MergeGrid {
+            grid_hw,
+            cu_seqlens,
+            merge_size,
+        } = grid;
         let num_patches_u32 = device::to_u32(num_patches, "vision merge patches")?;
         let hidden_u32 = device::to_u32(hidden_size, "vision merge hidden")?;
         let merge_u32 = device::to_u32(merge_size, "vision merge size")?;
@@ -384,22 +376,19 @@ impl VisionExecutor<'_> {
             .map_err(backend_error)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn normalize_patchify(
+    pub(super) fn normalize_patchify(
         &self,
         src: &Buffer,
         dst: &Buffer,
-        mean: [f32; 3],
-        std: [f32; 3],
-        num_patches: u64,
-        patch_size: u64,
-        temporal_patch_size: u64,
-        patch_dim: u64,
-        flags: u32,
+        layout: PatchLayout,
     ) -> Result<(), ModelError> {
+        use super::geometry::{IMAGE_MEAN as mean, IMAGE_STD as std};
+        let PatchLayout {
+            num_patches,
+            patch_size,
+            temporal_patch_size,
+            patch_dim,
+        } = layout;
         let num_patches_u32 = device::to_u32(num_patches, "vision patchify patches")?;
         let patch_size_u32 = device::to_u32(patch_size, "vision patchify patch_size")?;
         let temporal_u32 =
@@ -418,38 +407,14 @@ impl VisionExecutor<'_> {
                     patch_size: patch_size_u32,
                     temporal_patch_size: temporal_u32,
                     patch_dim: patch_dim_u32,
-                    flags,
+                    flags: 0,
                 },
             )
             .map_err(backend_error)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-    )]
-    pub(crate) fn rms_norm(
-        &self,
-        input: &Buffer,
-        weight: &Buffer,
-        out: &Buffer,
-        rows: u64,
-        hidden: u64,
-        eps: f32,
-    ) -> Result<(), ModelError> {
-        device::rms_norm(
-            self.ctx,
-            self.stream,
-            self.dtype,
-            &RmsNormOp {
-                input,
-                weight,
-                out,
-                rows,
-                hidden,
-                eps,
-            },
-        )
+    pub(super) fn rms_norm(&self, op: RmsNormOp<'_>) -> Result<(), ModelError> {
+        device::rms_norm(self.ctx, self.stream, self.dtype, &op)
     }
 }
 
@@ -459,7 +424,7 @@ pub(crate) fn copy_i32s(
     buffer: &Buffer,
     values: &[i32],
 ) -> Result<(), ModelError> {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
     for &value in values {
         bytes.extend_from_slice(&value.to_ne_bytes());
     }

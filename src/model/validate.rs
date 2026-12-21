@@ -5,24 +5,46 @@
 //! vision embedding scatter coverage checks.
 
 use crate::config::GlimmerConfig;
-use crate::kv_layout::{SlidingKvLayout, validate_sliding_batch_input};
+use crate::kv_layout::validate_sliding_batch_input;
 use crate::model::{GlimmerForwardInput, GlimmerMediaScatter};
 use kestrel_models::ModelError;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Tensor inputs and mutable outputs have distinct lifetimes"
-)]
-pub(crate) fn validate_forward_input(
+fn validate_tokens(
     config: &GlimmerConfig,
     input: &GlimmerForwardInput<'_>,
-    max_context: usize,
-    block_size: usize,
-    num_kv_blocks: usize,
-    max_sequences: usize,
-    sliding: Option<&SlidingKvLayout>,
     allow_image_tokens: bool,
 ) -> Result<(), ModelError> {
+    let vocab = config.text.vocab_size as u64;
+    for (index, &token) in input.token_ids.iter().enumerate() {
+        if token as u64 >= vocab {
+            return Err(ModelError::InvalidInput(format!(
+                "token_ids[{index}] {token} is outside vocab_size {vocab}"
+            )));
+        }
+        if config.video_token_id == Some(token) {
+            return Err(ModelError::Unsupported(
+                "Muse-Glimmer video tokens are not supported".to_string(),
+            ));
+        }
+        if !allow_image_tokens && config.image_token_id == Some(token) {
+            return Err(ModelError::Unsupported(
+                "Muse-Glimmer vision tokens require media descriptors".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+pub(super) fn validate_forward_input(
+    model: &super::GlimmerModel,
+    input: &GlimmerForwardInput<'_>,
+    allow_image_tokens: bool,
+) -> Result<(), ModelError> {
+    let max_context = model.max_context;
+    let max_sequences = model.max_sequences;
+    let block_size = model.block_size;
+    let num_kv_blocks = model.num_kv_blocks;
+    let sliding = model.sliding.as_ref();
     let tokens = input.token_ids.len();
     let num_seqs = input.seq_lens.len();
     if tokens == 0 || num_seqs == 0 {
@@ -59,24 +81,7 @@ pub(crate) fn validate_forward_input(
             input.block_table.len()
         )));
     }
-    let vocab = config.text.vocab_size as u64;
-    for (index, &token) in input.token_ids.iter().enumerate() {
-        if token as u64 >= vocab {
-            return Err(ModelError::InvalidInput(format!(
-                "token_ids[{index}] {token} is outside vocab_size {vocab}"
-            )));
-        }
-        if config.video_token_id == Some(token) {
-            return Err(ModelError::Unsupported(
-                "Muse-Glimmer video tokens are not supported".to_string(),
-            ));
-        }
-        if !allow_image_tokens && config.image_token_id == Some(token) {
-            return Err(ModelError::Unsupported(
-                "Muse-Glimmer vision tokens require media descriptors".to_string(),
-            ));
-        }
-    }
+    validate_tokens(&model.config, input, allow_image_tokens)?;
     for (index, &position) in input.positions.iter().enumerate() {
         if position as usize >= max_context {
             return Err(ModelError::InvalidInput(format!(

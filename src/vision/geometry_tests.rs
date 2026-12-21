@@ -147,3 +147,30 @@ fn pixel_shuffle_indices_group_merge_blocks_row_major() {
     );
     assert!(vision_pixel_shuffle_indices(3, 4, 2).is_err());
 }
+
+#[test]
+fn checked_geometry_respects_budget_on_extreme_aspect_ratio() {
+    assert_eq!(smart_resize(1, 100000, 28, 4).unwrap(), (28, 112));
+    assert_eq!(smart_resize(100000, 1, 28, 4).unwrap(), (112, 28));
+}
+
+#[test]
+fn rejects_unrepresentable_position_table() {
+    assert!(interpolate_position_embeddings(&[1.0, 2.0], 1, 2, 1, usize::MAX).is_err());
+}
+
+#[test]
+fn rejects_unrepresentable_rope_table() {
+    assert!(vision_rope_tables(1, 1, usize::MAX - 3, 10000.0, &[0]).is_err());
+}
+
+#[test]
+fn rejects_unrepresentable_patch_indices() {
+    assert!(vision_pixel_shuffle_indices(usize::MAX, 2, 1).is_err());
+    assert!(vision_position_ids(usize::MAX, 1, 1).is_err());
+}
+
+#[test]
+fn rejects_unrepresentable_window_grid() {
+    assert!(vision_window_plan(usize::MAX, 1, 2, 1).is_err());
+}

@@ -188,6 +188,8 @@ fn rejects_invalid_geometry_rope_sliding_and_token_ids() {
         ),
         (json!({"qk_scale_factor": -1.0}), "qk_scale_factor"),
         (json!({"output_multiplier": 0.0}), "output_multiplier"),
+        (json!({"rms_norm_eps": 1e-80}), "rms_norm_eps"),
+        (json!({"output_multiplier": 1e80}), "output_multiplier"),
         (json!({"rms_norm_eps": 0.0}), "rms_norm_eps"),
         (json!({"post_norm_eps": -1e-8}), "post_norm_eps"),
         (json!({"hidden_activation": "gelu"}), "hidden_activation"),

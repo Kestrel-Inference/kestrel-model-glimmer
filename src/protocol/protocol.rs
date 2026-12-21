@@ -162,26 +162,7 @@ impl GlimmerProtocol {
                 "Muse-Glimmer checkpoint has no vision_config; image media is unsupported",
             )
         })?;
-        let image_token = self.config.image_token_id.ok_or_else(|| {
-            ProtocolError::unsupported(
-                "Muse-Glimmer config lacks image_token_id; image media is unsupported",
-            )
-        })?;
-        let image_start = self.tokenizer.token_id(IMAGE_START_TOKEN).ok_or_else(|| {
-            ProtocolError::unsupported(
-                "Muse-Glimmer tokenizer lacks <|image_start|> required for image media",
-            )
-        })?;
-        let image_end = self.tokenizer.token_id(IMAGE_END_TOKEN).ok_or_else(|| {
-            ProtocolError::unsupported(
-                "Muse-Glimmer tokenizer lacks <|image_end|> required for image media",
-            )
-        })?;
-        if image_token == image_start || image_token == image_end || image_start == image_end {
-            return Err(ProtocolError::invalid_argument(
-                "Muse-Glimmer image start/end/patch token ids must be distinct",
-            ));
-        }
+        let [image_token, image_start, image_end] = self.image_special_tokens()?;
         let transformed = transform_media_request(request)?;
         let parsed = parse_chat_request_fields(&transformed)?;
         let rendered =
@@ -259,6 +240,58 @@ impl GlimmerProtocol {
                 visual_token_positions,
             });
         }
+        self.validate_rendered_images(
+            &tokens,
+            media,
+            total_visual,
+            [image_token, image_start, image_end],
+        )?;
+        let budget =
+            resolve_thinking_budget(rendered.open_thinking, parsed.positive_thinking_budget);
+        let (thinking_budget_max, thinking_close_token_id) =
+            self.resolve_thinking_close(rendered.open_thinking, budget)?;
+        Ok(ChatRenderResult {
+            tokens,
+            open_thinking: rendered.open_thinking,
+            thinking_budget_max,
+            thinking_close_token_id,
+            stop_token_ids: self.stop_token_ids.clone(),
+            stop_strings: Vec::new(),
+            media: plans,
+        })
+    }
+
+    fn image_special_tokens(&self) -> Result<[u32; 3], ProtocolError> {
+        let image_token = self.config.image_token_id.ok_or_else(|| {
+            ProtocolError::unsupported(
+                "Muse-Glimmer config lacks image_token_id; image media is unsupported",
+            )
+        })?;
+        let image_start = self.tokenizer.token_id(IMAGE_START_TOKEN).ok_or_else(|| {
+            ProtocolError::unsupported(
+                "Muse-Glimmer tokenizer lacks <|image_start|> required for image media",
+            )
+        })?;
+        let image_end = self.tokenizer.token_id(IMAGE_END_TOKEN).ok_or_else(|| {
+            ProtocolError::unsupported(
+                "Muse-Glimmer tokenizer lacks <|image_end|> required for image media",
+            )
+        })?;
+        if image_token == image_start || image_token == image_end || image_start == image_end {
+            return Err(ProtocolError::invalid_argument(
+                "Muse-Glimmer image start/end/patch token ids must be distinct",
+            ));
+        }
+        Ok([image_token, image_start, image_end])
+    }
+
+    fn validate_rendered_images(
+        &self,
+        tokens: &[u32],
+        media: &[ChatMediaInfo],
+        total_visual: usize,
+        [image_token, image_start, image_end]: [u32; 3],
+    ) -> Result<(), ProtocolError> {
         if let Some(video) = self.config.video_token_id
             && tokens.contains(&video)
         {
@@ -280,19 +313,7 @@ impl GlimmerProtocol {
                 media.len()
             )));
         }
-        let budget =
-            resolve_thinking_budget(rendered.open_thinking, parsed.positive_thinking_budget);
-        let (thinking_budget_max, thinking_close_token_id) =
-            self.resolve_thinking_close(rendered.open_thinking, budget)?;
-        Ok(ChatRenderResult {
-            tokens,
-            open_thinking: rendered.open_thinking,
-            thinking_budget_max,
-            thinking_close_token_id,
-            stop_token_ids: self.stop_token_ids.clone(),
-            stop_strings: Vec::new(),
-            media: plans,
-        })
+        Ok(())
     }
 }
 

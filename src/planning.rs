@@ -5,12 +5,11 @@
 //! Sliding-attention layers allocate fixed per-sequence KV rings
 //! (`max_sequences * R_blocks` blocks) instead of full-context KV pools, so
 //! their bytes are charged as fixed overhead while the planner only derives
-//! full-context KV blocks for full-attention layers. Forward workspaces are
-//! not included, matching the pre-existing planner estimates; bounds remain
-//! enforced by capacity checks.
+//! full-context KV blocks for full-attention layers. Forward scratch is charged for the
+//! largest scheduled text batch. Draft tap buffers are accounted separately.
 
 use kestrel_models::ModelError;
-use kestrel_weights::{LinearQuantFormat, W4_GROUP_SIZE, WeightReader, detect_linear_quant};
+use kestrel_weights::{LinearQuantFormat, W4_GROUP_SIZE, WeightReader};
 
 use crate::config::{GlimmerConfig, GlimmerTextConfig};
 use crate::kv_layout::{sliding_kv_layout, sliding_layer_count};
@@ -18,16 +17,15 @@ use crate::kv_quant::GlimmerKvQuant;
 use crate::vision::{checkpoint_has_vision_weights, vision_weight_bytes_estimate};
 use crate::weights::GlimmerWeightQuant;
 
-/// Planned device weight bytes for the optional dense vision tower: `0` when
-/// the checkpoint has no vision weights, otherwise the compute-dtype estimate
-/// for the complete vision tower + adapter + projection.
+/// Both v1 backends expand dense prepared matrices to f32. Budget the
+/// entire tower at that width, including small vectors and the position table
+/// as a conservative upper bound. The source dtype controls uploads only.
 pub(crate) fn planned_vision_weights(
     config: &GlimmerConfig,
     reader: &WeightReader,
-    compute_dtype: u32,
 ) -> Result<u64, ModelError> {
     if checkpoint_has_vision_weights(reader) {
-        vision_weight_bytes_estimate(config, compute_dtype)
+        vision_weight_bytes_estimate(config, kestrel_backend_abi::KESTREL_DTYPE_F32)
     } else {
         Ok(0)
     }
@@ -44,7 +42,7 @@ fn policy_matrix_bytes(
     match quant {
         GlimmerWeightQuant::Dense => rows
             .checked_mul(cols)
-            .and_then(|count| count.checked_mul(elem_size)),
+            .and_then(|count| count.checked_mul(elem_size.max(4))),
         GlimmerWeightQuant::W8PerChannel => rows
             .checked_mul(cols)
             .and_then(|count| count.checked_add(rows.checked_mul(2)?)),
@@ -65,7 +63,7 @@ fn policy_matrix_bytes(
 /// Prepared NVFP4 bytes for one `[rows, cols]` matrix: 4-bit codes
 /// (`rows*cols/2`), E4M3 group scales (`rows*(cols/16)`) and the trailing
 /// 4-byte effective global scale (`9/16` byte/weight plus exact global tail).
-fn nvfp4_matrix_bytes(rows: usize, cols: usize) -> Result<u64, ModelError> {
+pub(crate) fn nvfp4_matrix_bytes(rows: usize, cols: usize) -> Result<u64, ModelError> {
     if rows == 0 || cols == 0 || !cols.is_multiple_of(16) {
         return Err(ModelError::Weights(format!(
             "NVFP4 matrix [{rows}, {cols}] requires positive rows and cols divisible by 16"
@@ -86,17 +84,12 @@ fn source_format(
     reader: &WeightReader,
     name: &str,
 ) -> Result<Option<LinearQuantFormat>, ModelError> {
-    if reader.is_gguf() {
-        return Ok(None);
-    }
-    let prefix = name.strip_suffix(".weight").unwrap_or(name);
-    let keys = detect_linear_quant(
-        prefix,
-        |key| reader.has_tensor(key),
-        |key| reader.dtype(key).ok(),
-    )
-    .map_err(|error| ModelError::Weights(format!("quant detection for '{name}': {error}")))?;
-    Ok(keys.map(|keys| keys.format))
+    Ok(crate::weights::detect_source(reader, name)?.map(|keys| keys.format))
+}
+
+pub(crate) struct WeightBudget {
+    pub(crate) total: u64,
+    pub(crate) mlp_bytes: Vec<u64>,
 }
 
 /// Matrix storage bytes estimate used by the execution planner.
@@ -118,7 +111,7 @@ pub(crate) fn planned_weights(
     reader: &WeightReader,
     quant: GlimmerWeightQuant,
     elem_size: u64,
-) -> Result<(u64, u64), ModelError> {
+) -> Result<WeightBudget, ModelError> {
     weight_totals(config, quant, elem_size, |name| source_format(reader, name))
 }
 
@@ -164,7 +157,7 @@ fn planned_weight_bytes_with<F>(
 where
     F: FnMut(&str) -> Result<Option<LinearQuantFormat>, ModelError>,
 {
-    weight_totals(config, quant, elem_size, detect).map(|pair| pair.0)
+    weight_totals(config, quant, elem_size, detect).map(|budget| budget.total)
 }
 
 fn weight_totals<F>(
@@ -172,13 +165,12 @@ fn weight_totals<F>(
     quant: GlimmerWeightQuant,
     elem_size: u64,
     mut detect: F,
-) -> Result<(u64, u64), ModelError>
+) -> Result<WeightBudget, ModelError>
 where
     F: FnMut(&str) -> Result<Option<LinearQuantFormat>, ModelError>,
 {
     let mut total = 0u64;
-    let mut mlp_total = 0u64;
-    let mut largest_mlp = 0u64;
+    let mut mlp_bytes = Vec::new();
     let hidden = config.hidden_size;
     let intermediate = config.intermediate_size;
     let vocab = config.vocab_size;
@@ -235,10 +227,16 @@ where
         )?;
         let gate_name = format!("{base}.mlp.gate_proj.weight");
         let up_name = format!("{base}.mlp.up_proj.weight");
-        let gate_nvfp4 = is_nvfp4_format(detect(&gate_name)?);
-        let up_nvfp4 = is_nvfp4_format(detect(&up_name)?);
-        let fused_rows = intermediate * 2;
-        let fused_bytes = if gate_nvfp4 && up_nvfp4 {
+        let gate = detect(&gate_name)?;
+        let up = detect(&up_name)?;
+        let native = match (gate, up) {
+            (None, None) => is_nvfp4_format(detect(&format!("{base}.mlp.gate_up_proj.weight"))?),
+            _ => is_nvfp4_format(gate) && is_nvfp4_format(up),
+        };
+        let fused_rows = intermediate
+            .checked_mul(2)
+            .ok_or_else(|| ModelError::Config("fused MLP rows overflow".into()))?;
+        let fused_bytes = if native {
             // The two NVFP4 parts are concatenated into one prepared matrix
             // with a single reconciled global-scale tail.
             nvfp4_matrix_bytes(fused_rows, hidden)?
@@ -246,11 +244,9 @@ where
             policy_matrix_bytes(fused_rows, hidden, quant, elem_size)?
         };
         add_planned_bytes(&mut total, fused_bytes)?;
-        let layer_mlp = total - before_mlp;
-        mlp_total += layer_mlp;
-        largest_mlp = largest_mlp.max(layer_mlp);
+        mlp_bytes.push(total - before_mlp);
     }
-    Ok((total, mlp_total - largest_mlp))
+    Ok(WeightBudget { total, mlp_bytes })
 }
 
 /// Bytes of all per-sequence sliding KV rings across sliding layers.
@@ -293,7 +289,6 @@ pub(crate) fn planned_sliding_kv_bytes(
 /// Required full-attention KV bytes for the requested capacity (`max_context`
 /// rounded up to whole blocks per sequence, `max_sequences` sequences, K+V for
 /// every full-attention layer) using `kv_quant` row storage.
-#[cfg(test)]
 pub(crate) fn planned_full_kv_bytes(
     config: &GlimmerTextConfig,
     max_context: usize,
@@ -363,17 +358,26 @@ pub(crate) fn planner_kv_geometry(
     Ok((1, plan_head_dim))
 }
 
+pub(crate) struct KvLimits {
+    pub(crate) max_context: usize,
+    pub(crate) block_size: usize,
+    pub(crate) max_sequences: usize,
+    pub(crate) prefill_chunk_tokens: usize,
+}
 /// Fixed overhead bytes (norms + rope caches + sliding KV rings) charged
 /// against device memory.
 pub(crate) fn planned_fixed_overhead(
     config: &GlimmerTextConfig,
-    max_context: usize,
-    block_size: usize,
-    max_sequences: usize,
-    prefill_chunk_tokens: usize,
+    limits: KvLimits,
     elem_size: u64,
     kv_quant: GlimmerKvQuant,
 ) -> Result<u64, ModelError> {
+    let KvLimits {
+        max_context,
+        block_size,
+        max_sequences,
+        prefill_chunk_tokens,
+    } = limits;
     let layers = config.num_hidden_layers as u64;
     let hidden = config.hidden_size as u64;
     let head_dim = config.head_dim as u64;
@@ -404,9 +408,12 @@ pub(crate) fn planned_fixed_overhead(
         elem_size,
         kv_quant,
     )?;
+    let tokens = prefill_chunk_tokens.min(max_context).max(max_sequences);
+    let workspace = crate::forward::Workspace::planned_bytes(config, tokens, elem_size)?;
     let total = norm_bytes
         .checked_add(cache_bytes)
         .and_then(|value| value.checked_add(sliding_kv_bytes))
+        .and_then(|value| value.checked_add(workspace))
         .ok_or_else(|| ModelError::Config("planned fixed overhead overflows".to_string()))?;
     Ok(total)
 }
@@ -416,7 +423,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        nvfp4_matrix_bytes, planned_fixed_overhead, planned_full_kv_bytes,
+        KvLimits, nvfp4_matrix_bytes, planned_fixed_overhead, planned_full_kv_bytes,
         planned_sliding_kv_bytes, planned_weight_bytes, planned_weight_bytes_with,
         planner_kv_geometry, policy_matrix_bytes,
     };
@@ -475,9 +482,18 @@ mod tests {
         let full_context_blocks = 16u64;
         let full_equivalent_sliding_bytes = 2 * full_layers * full_context_blocks * 4 * 2 * 8 * 4;
         assert!(ring_bytes < full_equivalent_sliding_bytes);
-        let overhead =
-            planned_fixed_overhead(&config, 16, 4, 1, 2, elem_size, GlimmerKvQuant::None)
-                .expect("overhead");
+        let overhead = planned_fixed_overhead(
+            &config,
+            KvLimits {
+                max_context: 16,
+                block_size: 4,
+                max_sequences: 1,
+                prefill_chunk_tokens: 2,
+            },
+            elem_size,
+            GlimmerKvQuant::None,
+        )
+        .expect("overhead");
         assert!(overhead >= ring_bytes);
     }
 
@@ -575,10 +591,12 @@ mod tests {
         assert!(weight_bytes > 14 * gib && weight_bytes < 16 * gib);
         let fixed = planned_fixed_overhead(
             &config,
-            max_context,
-            block_size,
-            1,
-            512,
+            KvLimits {
+                max_context,
+                block_size,
+                max_sequences: 1,
+                prefill_chunk_tokens: 512,
+            },
             elem_size,
             GlimmerKvQuant::W4,
         )
@@ -650,7 +668,7 @@ mod tests {
         let w4 = policy_matrix_bytes(4, 32, GlimmerWeightQuant::W4Group32, 2).expect("w4");
         assert_eq!(w4, 4 * 16 + 4 * 2);
         let dense = policy_matrix_bytes(4, 32, GlimmerWeightQuant::Dense, 2).expect("dense");
-        assert_eq!(dense, 4 * 32 * 2);
+        assert_eq!(dense, 4 * 32 * 4);
         assert!(policy_matrix_bytes(4, 24, GlimmerWeightQuant::W4Group32, 2).is_err());
     }
 
@@ -718,5 +736,58 @@ mod tests {
         .expect("official nvfp4");
         let gib = 1024u64 * 1024 * 1024;
         assert!(all_nvfp4 > 14 * gib && all_nvfp4 < 18 * gib, "{all_nvfp4}");
+    }
+
+    #[test]
+    fn fused_nvfp4_source_and_separate_projections_have_the_same_budget() {
+        let config = text_config();
+        let plan = |fused: bool| {
+            planned_weight_bytes_with(&config, GlimmerWeightQuant::Dense, 2, |name| {
+                let native = if fused {
+                    name.ends_with(".mlp.gate_up_proj.weight")
+                } else {
+                    name.ends_with(".mlp.gate_proj.weight") || name.ends_with(".mlp.up_proj.weight")
+                };
+                Ok(native.then_some(LinearQuantFormat::Nvfp4Ct))
+            })
+            .unwrap()
+        };
+        assert_eq!(plan(true), plan(false));
+    }
+
+    #[test]
+    fn prefill_workspace_is_charged_even_without_sliding_layers() {
+        let mut config = text_config();
+        let full = *config.layer_types.last().unwrap();
+        config.layer_types.fill(full);
+        let plan = |chunk| {
+            planned_fixed_overhead(
+                &config,
+                KvLimits {
+                    max_context: 16,
+                    block_size: 4,
+                    max_sequences: 1,
+                    prefill_chunk_tokens: chunk,
+                },
+                2,
+                GlimmerKvQuant::None,
+            )
+            .unwrap()
+        };
+        let row = 4 * config.hidden_size
+            + 5 * config.q_dim()
+            + 3 * config.kv_dim()
+            + 3 * config.intermediate_size;
+        assert_eq!(plan(5) - plan(1), 4 * row as u64 * 2);
+        assert_eq!(plan(32), plan(16));
+    }
+
+    #[test]
+    fn prepared_dense_storage_is_fp32_even_with_bf16_compute() {
+        let text = text_config();
+        assert_eq!(
+            planned_weight_bytes(&text, GlimmerWeightQuant::Dense, 2).unwrap(),
+            planned_weight_bytes(&text, GlimmerWeightQuant::Dense, 4).unwrap()
+        );
     }
 }

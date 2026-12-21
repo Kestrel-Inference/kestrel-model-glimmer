@@ -74,25 +74,22 @@ pub fn smart_resize(
         ideal_h = (max_tokens as f64 / ratio).sqrt();
         ideal_w = ideal_h * ratio;
     }
-    let hs = [ideal_h.floor() as i64, ideal_h.ceil() as i64];
-    let ws = [ideal_w.floor() as i64, ideal_w.ceil() as i64];
-    let mut candidates: Vec<(i64, i64)> = Vec::new();
-    for &h in &hs {
-        for &w in &ws {
-            if !candidates.contains(&(h, w))
-                && h >= 1
-                && w >= 1
-                && h.saturating_mul(w) <= max_tokens as i64
-            {
+    let hs = [grid_index(ideal_h.floor())?, grid_index(ideal_h.ceil())?];
+    let ws = [grid_index(ideal_w.floor())?, grid_index(ideal_w.ceil())?];
+    let mut candidates = Vec::new();
+    for h in hs {
+        for w in ws {
+            if h > 0 && w > 0 && h <= max_tokens / w {
                 candidates.push((h, w));
             }
         }
     }
     if candidates.is_empty() {
-        candidates.push((
-            round_ties_even(ideal_h).max(1),
-            round_ties_even(ideal_w).max(1),
-        ));
+        // Sub-cell axes still need one cell. Bound the long axis by the
+        // remaining budget after rounding the short axis up to one.
+        let h = grid_index(ideal_h.round_ties_even())?.clamp(1, max_tokens);
+        let w = grid_index(ideal_w.round_ties_even())?.clamp(1, max_tokens / h);
+        candidates.push((h, w));
     }
     let target_ratio = height as f64 / width as f64;
     let mut best = candidates[0];
@@ -104,22 +101,22 @@ pub fn smart_resize(
             best_error = error;
         }
     }
-    let resized_h = usize::try_from(best.0)
-        .ok()
-        .and_then(|patches| patches.checked_mul(patch_size))
+    let resized_h = best
+        .0
+        .checked_mul(patch_size)
         .ok_or_else(|| "smart_resize height overflow".to_string())?;
-    let resized_w = usize::try_from(best.1)
-        .ok()
-        .and_then(|patches| patches.checked_mul(patch_size))
+    let resized_w = best
+        .1
+        .checked_mul(patch_size)
         .ok_or_else(|| "smart_resize width overflow".to_string())?;
     Ok((resized_h, resized_w))
 }
 
-fn round_ties_even(value: f64) -> i64 {
-    if !value.is_finite() {
-        return 0;
+pub(super) fn grid_index(value: f64) -> Result<usize, String> {
+    if !(0.0..2f64.powi(usize::BITS.cast_signed())).contains(&value) || value.fract() != 0.0 {
+        return Err("vision grid index is not a representable whole number".into());
     }
-    value.round_ties_even() as i64
+    Ok(value as usize)
 }
 
 /// Plans the resized geometry for one image using the official
@@ -160,6 +157,14 @@ pub fn plan_vision_grid(
     })
 }
 
+fn reserve_table<T>(len: usize) -> Result<Vec<T>, String> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|e| format!("vision table of {len} entries: {e}"))?;
+    Ok(values)
+}
+
 /// Official `get_vision_position_ids` spatial ordering (no temporal frame
 /// repetition for still images), returned as `[h_pos, w_pos]` pairs in the
 /// encoder's merged block order.
@@ -179,7 +184,7 @@ pub fn vision_position_ids(
     let count = grid_h
         .checked_mul(grid_w)
         .ok_or_else(|| "vision position id count overflows".to_string())?;
-    let mut positions = Vec::with_capacity(count);
+    let mut positions = reserve_table(count)?;
     let blocks_h = grid_h / spatial_merge_size;
     let blocks_w = grid_w / spatial_merge_size;
     for block_h in 0..blocks_h {
@@ -226,55 +231,26 @@ pub fn vision_window_plan(
     let total = grid_h
         .checked_mul(grid_w)
         .ok_or_else(|| "vision patch grid overflows".to_string())?;
-    let pad_h = window - (grid_h % window);
-    let pad_w = window - (grid_w % window);
-    let windows_h = (grid_h + pad_h) / window;
-    let windows_w = (grid_w + pad_w) / window;
-    let mut index = Vec::with_capacity(total);
-    let mut cu = vec![0i32];
-    for window_h in 0..windows_h {
-        for window_w in 0..windows_w {
-            let mut count = 0usize;
-            for row_offset in 0..window {
-                let row = window_h * window + row_offset;
-                if row >= grid_h {
-                    continue;
-                }
-                for col_offset in 0..window {
-                    let col = window_w * window + col_offset;
-                    if col >= grid_w {
-                        continue;
-                    }
-                    let value = row
-                        .checked_mul(grid_w)
-                        .and_then(|value| value.checked_add(col))
-                        .and_then(|value| i32::try_from(value).ok())
-                        .ok_or_else(|| "vision window index exceeds i32".to_string())?;
-                    index.push(value);
-                    count += 1;
+    i32::try_from(total).map_err(|_| "vision window seqlens exceed i32")?;
+    let windows = grid_h.div_ceil(window) * grid_w.div_ceil(window);
+    let mut index = reserve_table(total)?;
+    let mut cu = reserve_table(windows + 1)?;
+    cu.push(0);
+    // Only visit real patches. Empty padding windows have no sequence boundary.
+    for top in (0..grid_h).step_by(window) {
+        for left in (0..grid_w).step_by(window) {
+            for row in top..top.saturating_add(window).min(grid_h) {
+                for col in left..left.saturating_add(window).min(grid_w) {
+                    index.push(
+                        i32::try_from(row * grid_w + col)
+                            .map_err(|_| "vision window index exceeds i32")?,
+                    );
                 }
             }
-            let last = *cu.last().ok_or("missing initial vision window offset")?;
-            let next = i32::try_from(count)
-                .ok()
-                .and_then(|count| last.checked_add(count))
-                .ok_or_else(|| "vision window seqlens overflow".to_string())?;
-            cu.push(next);
+            cu.push(i32::try_from(index.len()).map_err(|_| "vision window seqlens exceed i32")?);
         }
     }
-    if index.len() != total {
-        return Err(format!(
-            "vision window index produced {} entries, expected {total}",
-            index.len()
-        ));
-    }
-    let mut unique = Vec::with_capacity(cu.len());
-    for value in cu {
-        if unique.last() != Some(&value) {
-            unique.push(value);
-        }
-    }
-    Ok((index, unique))
+    Ok((index, cu))
 }
 
 /// Official axial 2D RoPE `(cos, sin)` tables `[tokens, head_dim / 2]` for the
@@ -299,34 +275,38 @@ pub fn vision_rope_tables(
     if !rope_theta.is_finite() || rope_theta <= 0.0 {
         return Err("vision rope_theta must be finite and positive".to_string());
     }
-    let positions = vision_position_ids(grid_h, grid_w, 1)?;
-    let total = positions.len();
-    if window_index.len() != total {
+    let total = grid_h
+        .checked_mul(grid_w)
+        .ok_or("vision patch count overflows")?;
+    if total == 0 || window_index.len() != total {
         return Err(format!(
-            "vision window index has {} entries, expected {total}",
+            "invalid vision grid {grid_h}x{grid_w} for {} indices",
             window_index.len()
         ));
     }
-    let spatial_dim = head_dim / 2;
-    let quarter = spatial_dim / 2;
-    let inv_freq: Vec<f32> = (0..quarter)
-        .map(|j| {
-            let exponent = (2 * j) as f64 / spatial_dim as f64;
-            (1.0 / rope_theta.powf(exponent)) as f32
-        })
-        .collect();
     let half_dim = head_dim / 2;
-    let mut cos = Vec::with_capacity(total * half_dim);
-    let mut sin = Vec::with_capacity(total * half_dim);
+    let quarter = half_dim / 2;
+    let elements = total
+        .checked_mul(half_dim)
+        .ok_or("vision RoPE table size overflows")?;
+    let mut cos = reserve_table(elements)?;
+    let mut sin = reserve_table(elements)?;
+    let mut inv_freq = reserve_table(quarter)?;
+    for j in 0..quarter {
+        let exponent = (2 * j) as f64 / half_dim as f64;
+        inv_freq.push(super::feature_f32(1.0 / rope_theta.powf(exponent)));
+    }
     for &window_value in window_index {
         let orig = usize::try_from(window_value)
             .map_err(|_| format!("negative window index {window_value}"))?;
-        let position = *positions
-            .get(orig)
-            .ok_or_else(|| format!("window index {orig} exceeds patch count {total}"))?;
-        // Official: position_ids = stack([h, w]).flip(-1) + 1 = [w + 1, h + 1].
-        let w_index = (position[1] + 1) as f32;
-        let h_index = (position[0] + 1) as f32;
+        if orig >= total {
+            return Err(format!(
+                "vision window index {orig} out of range for {total} patches"
+            ));
+        }
+        // Merge size one has ordinary raster order.
+        let w_index = (orig % grid_w + 1) as f32;
+        let h_index = (orig / grid_w + 1) as f32;
         for &freq in &inv_freq {
             let angle = w_index * freq;
             cos.push(angle.cos());
@@ -341,7 +321,7 @@ pub fn vision_rope_tables(
     Ok((cos, sin))
 }
 
-fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
+fn axis_taps(index: usize, size: usize, side: usize) -> Result<([usize; 2], [f32; 2]), String> {
     let index_f = index as f32;
     let size_f = size as f32;
     let side_f = side as f32;
@@ -351,18 +331,14 @@ fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
     let mut taps = [0usize; 2];
     let mut weights = [0.0f32; 2];
     for (offset, (tap, weight)) in taps.iter_mut().zip(weights.iter_mut()).enumerate() {
-        let offset_f = offset as f32;
-        let raw = floor as i64 + offset as i64;
-        let clamped = raw.clamp(0, (side - 1) as i64) as usize;
-        let distance = (src - (floor + offset_f)).abs();
-        let mut value = (1.0 - distance).max(0.0);
-        if raw < 0 || raw >= side as i64 {
-            value = 0.0;
+        let raw = f64::from(floor) + offset as f64;
+        if (0.0..side as f64).contains(&raw) {
+            *tap = grid_index(raw)?;
+            let distance = (src - (floor + offset as f32)).abs();
+            *weight = (1.0 - distance).max(0.0);
         }
-        *tap = clamped;
-        *weight = value;
     }
-    (taps, weights)
+    Ok((taps, weights))
 }
 
 /// Official `get_vision_interpolation_indices_and_weights` host evaluation for
@@ -397,19 +373,26 @@ pub fn interpolate_position_embeddings(
     // helper with `spatial_merge_size=1`: sequence index `within` decodes to
     // row = within // grid_h (target extent W) and col = within % grid_h
     // (target extent H). Precompute per-axis taps over those coordinate ranges.
-    let row_taps: Vec<_> = (0..grid_w)
-        .map(|row| axis_taps(row, grid_w, side))
-        .collect();
-    let col_taps: Vec<_> = (0..grid_h)
-        .map(|col| axis_taps(col, grid_h, side))
-        .collect();
-    let mut output = Vec::with_capacity(patches * hidden);
+    let entries = patches
+        .checked_mul(hidden)
+        .ok_or("position interpolation table overflows")?;
+    let mut output = reserve_table(entries)?;
+    let mut row_taps = reserve_table(grid_w)?;
+    let mut col_taps = reserve_table(grid_h)?;
+    for row in 0..grid_w {
+        row_taps.push(axis_taps(row, grid_w, side)?);
+    }
+    for col in 0..grid_h {
+        col_taps.push(axis_taps(col, grid_h, side)?);
+    }
+    let mut acc = reserve_table(hidden)?;
+    acc.resize(hidden, 0.0f64);
     for patch in 0..patches {
         let row = patch / grid_h;
         let col = patch % grid_h;
         let (h_taps, h_weights) = row_taps[row];
         let (w_taps, w_weights) = col_taps[col];
-        let mut acc = vec![0.0f64; hidden];
+        acc.fill(0.0);
         for (h_pos, &h_tap) in h_taps.iter().enumerate() {
             for (w_pos, &w_tap) in w_taps.iter().enumerate() {
                 let weight = h_weights[h_pos] * w_weights[w_pos];
@@ -423,7 +406,7 @@ pub fn interpolate_position_embeddings(
                 }
             }
         }
-        output.extend(acc.into_iter().map(|value| value as f32));
+        output.extend(acc.iter().copied().map(super::feature_f32));
     }
     Ok(output)
 }
@@ -443,7 +426,10 @@ pub fn vision_pixel_shuffle_indices(
             "grid {grid_h}x{grid_w} is not divisible by merge_size {merge_size}"
         ));
     }
-    let mut indices = Vec::with_capacity(grid_h * grid_w);
+    let count = grid_h
+        .checked_mul(grid_w)
+        .ok_or("pixel shuffle grid overflows")?;
+    let mut indices = reserve_table(count)?;
     for block_h in 0..(grid_h / merge_size) {
         for block_w in 0..(grid_w / merge_size) {
             for in_h in 0..merge_size {

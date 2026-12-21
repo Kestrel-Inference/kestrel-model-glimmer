@@ -57,42 +57,7 @@ pub(crate) fn validate_request_media(
                 item.media_index
             )));
         }
-        if item.kind != 0 {
-            return Err(ModelError::Unsupported(format!(
-                "media {} has kind {}; Muse-Glimmer vision supports image media only (kind 0); video/audio are unsupported",
-                item.media_index, item.kind
-            )));
-        }
-        if item.frame_count != 1 {
-            return Err(ModelError::Unsupported(format!(
-                "media {} has frame_count {}; Muse-Glimmer vision supports single-frame images only",
-                item.media_index, item.frame_count
-            )));
-        }
-        if item.width == 0 || item.height == 0 {
-            return Err(vneg(format!(
-                "media {} width and height must be positive",
-                item.media_index
-            )));
-        }
-        let expected_pixels = u64::from(item.width)
-            .checked_mul(u64::from(item.height))
-            .and_then(|value| value.checked_mul(3))
-            .ok_or_else(|| vneg(format!("media {} pixel size overflows", item.media_index)))?;
-        if item.pixels.len() as u64 != expected_pixels {
-            return Err(vneg(format!(
-                "media {} pixels length {} does not match width*height*3={expected_pixels}",
-                item.media_index,
-                item.pixels.len()
-            )));
-        }
-        let actual_hash = fnv1a_64_rgb_image(item.width, item.height, &item.pixels);
-        if item.content_hash != actual_hash {
-            return Err(vneg(format!(
-                "media {} content_hash {} does not match payload hash {actual_hash}",
-                item.media_index, item.content_hash
-            )));
-        }
+        validate_rgb_payload(item)?;
         let grid = plan_vision_grid(vision, item.width as usize, item.height as usize).map_err(
             |error| {
                 vneg(format!(
@@ -180,6 +145,17 @@ pub(crate) fn validate_request_media(
         spans.push((token_offset, token_end));
         grids.push(grid);
     }
+    validate_prompt_spans(config, prompt, media, &mut spans, image_token)?;
+    Ok(grids)
+}
+
+fn validate_prompt_spans(
+    config: &GlimmerConfig,
+    prompt: &[u32],
+    media: &[RequestMedia],
+    spans: &mut [(usize, usize)],
+    image_token: u32,
+) -> Result<(), ModelError> {
     spans.sort_unstable();
     for pair in spans.windows(2) {
         if pair[1].0 < pair[0].1 {
@@ -207,7 +183,47 @@ pub(crate) fn validate_request_media(
             )));
         }
     }
-    Ok(grids)
+    Ok(())
+}
+
+fn validate_rgb_payload(item: &RequestMedia) -> Result<(), ModelError> {
+    if item.kind != 0 {
+        return Err(ModelError::Unsupported(format!(
+            "media {} has kind {}; Muse-Glimmer vision supports image media only (kind 0); video/audio are unsupported",
+            item.media_index, item.kind
+        )));
+    }
+    if item.frame_count != 1 {
+        return Err(ModelError::Unsupported(format!(
+            "media {} has frame_count {}; Muse-Glimmer vision supports single-frame images only",
+            item.media_index, item.frame_count
+        )));
+    }
+    if item.width == 0 || item.height == 0 {
+        return Err(vneg(format!(
+            "media {} width and height must be positive",
+            item.media_index
+        )));
+    }
+    let expected_pixels = u64::from(item.width)
+        .checked_mul(u64::from(item.height))
+        .and_then(|value| value.checked_mul(3))
+        .ok_or_else(|| vneg(format!("media {} pixel size overflows", item.media_index)))?;
+    if item.pixels.len() as u64 != expected_pixels {
+        return Err(vneg(format!(
+            "media {} pixels length {} does not match width*height*3={expected_pixels}",
+            item.media_index,
+            item.pixels.len()
+        )));
+    }
+    let actual_hash = fnv1a_64_rgb_image(item.width, item.height, &item.pixels);
+    if item.content_hash != actual_hash {
+        return Err(vneg(format!(
+            "media {} content_hash {} does not match payload hash {actual_hash}",
+            item.media_index, item.content_hash
+        )));
+    }
+    Ok(())
 }
 
 /// Resizes decoded image pixels for each unique image, runs the tower once per
@@ -244,44 +260,11 @@ pub(crate) fn encode_request_media(
         ModelError::Unsupported("Muse-Glimmer vision_config is missing".to_string())
     })?;
     let patch_size = vision_config.patch_size;
-    let mut unique: Vec<VisionImage> = Vec::new();
-    let mut unique_rows: Vec<usize> = Vec::new();
-    let mut index_by_key: HashMap<(u64, u32, u32, u32, u32), usize> = HashMap::new();
-    let mut media_unique: Vec<usize> = Vec::with_capacity(media.len());
-    for (position, item) in media.iter().enumerate() {
-        let grid = &grids[position];
-        let grid_h = u32::try_from(grid.grid_h)
-            .map_err(|_| vneg(format!("media {} grid_h exceeds u32", item.media_index)))?;
-        let grid_w = u32::try_from(grid.grid_w)
-            .map_err(|_| vneg(format!("media {} grid_w exceeds u32", item.media_index)))?;
-        let key = (item.content_hash, item.width, item.height, grid_h, grid_w);
-        if let Some(&existing) = index_by_key.get(&key) {
-            media_unique.push(existing);
-            continue;
-        }
-        let original = RgbImage::new(
-            item.width as usize,
-            item.height as usize,
-            item.pixels.clone(),
-        )
-        .map_err(|error| {
-            vneg(format!(
-                "media {} image buffer invalid: {error}",
-                item.media_index
-            ))
-        })?;
-        let image = VisionImage::from_original(&original, grid, patch_size).map_err(|error| {
-            vneg(format!(
-                "media {} image preprocessing failed: {error}",
-                item.media_index
-            ))
-        })?;
-        let unique_index = unique.len();
-        unique.push(image);
-        unique_rows.push(grid.num_merged_tokens());
-        index_by_key.insert(key, unique_index);
-        media_unique.push(unique_index);
-    }
+    let UniqueImages {
+        unique,
+        unique_rows,
+        media_unique,
+    } = prepare_unique_images(media, grids, patch_size)?;
     let encoded = vision.encode_batch(ctx, stream, &unique)?;
     let mut unique_offsets = Vec::with_capacity(unique.len());
     let mut unique_total = 0usize;
@@ -366,6 +349,62 @@ pub(crate) fn encode_request_media(
     }))
 }
 
+struct UniqueImages {
+    unique: Vec<VisionImage>,
+    unique_rows: Vec<usize>,
+    media_unique: Vec<usize>,
+}
+
+fn prepare_unique_images(
+    media: &[RequestMedia],
+    grids: &[VisionGrid],
+    patch_size: usize,
+) -> Result<UniqueImages, ModelError> {
+    let mut unique: Vec<VisionImage> = Vec::new();
+    let mut unique_rows: Vec<usize> = Vec::new();
+    let mut index_by_key: HashMap<(u64, u32, u32, u32, u32), usize> = HashMap::new();
+    let mut media_unique: Vec<usize> = Vec::with_capacity(media.len());
+    for (position, item) in media.iter().enumerate() {
+        let grid = &grids[position];
+        let grid_h = u32::try_from(grid.grid_h)
+            .map_err(|_| vneg(format!("media {} grid_h exceeds u32", item.media_index)))?;
+        let grid_w = u32::try_from(grid.grid_w)
+            .map_err(|_| vneg(format!("media {} grid_w exceeds u32", item.media_index)))?;
+        let key = (item.content_hash, item.width, item.height, grid_h, grid_w);
+        if let Some(&existing) = index_by_key.get(&key) {
+            media_unique.push(existing);
+            continue;
+        }
+        let original = RgbImage::new(
+            item.width as usize,
+            item.height as usize,
+            item.pixels.clone(),
+        )
+        .map_err(|error| {
+            vneg(format!(
+                "media {} image buffer invalid: {error}",
+                item.media_index
+            ))
+        })?;
+        let image = VisionImage::from_original(&original, grid, patch_size).map_err(|error| {
+            vneg(format!(
+                "media {} image preprocessing failed: {error}",
+                item.media_index
+            ))
+        })?;
+        let unique_index = unique.len();
+        unique.push(image);
+        unique_rows.push(grid.num_merged_tokens());
+        index_by_key.insert(key, unique_index);
+        media_unique.push(unique_index);
+    }
+    Ok(UniqueImages {
+        unique,
+        unique_rows,
+        media_unique,
+    })
+}
+
 /// Builds chunk-local scatter positions for all visual rows: positions inside
 /// `[chunk_start, chunk_end)` become offsets relative to the chunk, others
 /// become `-1`. Returns `None` when no visual row falls inside the chunk.
@@ -373,17 +412,41 @@ pub(crate) fn chunk_scatter_positions(
     positions: &[u32],
     chunk_start: usize,
     chunk_end: usize,
-) -> Option<Vec<i32>> {
+) -> Result<Option<Vec<i32>>, ModelError> {
     let mut any = false;
     let mut relative = Vec::with_capacity(positions.len());
     for &position in positions {
         let position = position as usize;
         if position >= chunk_start && position < chunk_end {
             any = true;
-            relative.push((position - chunk_start) as i32);
+            relative.push(
+                i32::try_from(position - chunk_start)
+                    .map_err(|_| vneg("visual scatter offset exceeds i32"))?,
+            );
         } else {
             relative.push(-1);
         }
     }
-    any.then_some(relative)
+    Ok(any.then_some(relative))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_scatter_positions;
+
+    #[test]
+    fn scatter_offsets_do_not_wrap_into_negative_sentinels() {
+        assert!(matches!(
+            chunk_scatter_positions(&[u32::MAX - 1], 0, u32::MAX as usize),
+            Err(super::ModelError::InvalidInput(_))
+        ));
+        assert_eq!(
+            chunk_scatter_positions(&[1, 2, 3, 4], 2, 4).expect("range"),
+            Some(vec![-1, 0, 1, -1])
+        );
+        assert_eq!(
+            chunk_scatter_positions(&[1, 4], 2, 4).expect("outside"),
+            None
+        );
+    }
 }

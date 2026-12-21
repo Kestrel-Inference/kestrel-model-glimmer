@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Muse-Glimmer DFlash2 integration: sidecar discovery, draft config
-//! validation, load planning, and sliding-ring rollback snapshots.
+//! validation and load planning.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kestrel_backend::{Buffer, Context, Stream};
+use kestrel_backend::{Context, Stream};
 use kestrel_dflash2::{
     DraftConfig, DraftDenseQuant, DraftLoadOptions, DraftRuntime, DraftRuntimeError,
     estimate_state_bytes, estimate_weight_bytes, estimate_workspace_bytes,
 };
 use kestrel_engine::EngineError;
 use kestrel_models::ModelError;
-use kestrel_models::error::backend_error;
+
 use kestrel_models::validate::compute_elem_size;
 use kestrel_weights::WeightReader;
 
-use crate::config::{GlimmerTextConfig, LayerType};
-use crate::model::GlimmerModel;
+use crate::config::GlimmerTextConfig;
 
 /// Returns `<model_dir>/dflash2` when it contains both a DFlash2 draft
 /// `config.json` and safetensors weights, for automatic sidecar discovery.
@@ -76,8 +75,7 @@ pub(crate) fn map_runtime_error(error: DraftRuntimeError) -> EngineError {
 }
 
 /// Loads and validates the DFlash2 sidecar config against the Glimmer target
-/// geometry. Explicit `dflash2DenseQuant` wins; otherwise
-/// `KESTREL_DFLASH2_DENSE_QUANT` is read once here at load time.
+/// geometry. Startup overrides have already been resolved.
 pub(crate) fn load_draft_plan(
     dir: &Path,
     target: &GlimmerTextConfig,
@@ -122,10 +120,7 @@ pub(crate) fn load_draft_plan(
             "dflash2 requires at least one target layer".to_string(),
         ));
     }
-    let load_options = match dense_quant {
-        Some(dense) => DraftLoadOptions::new(dense),
-        None => DraftLoadOptions::from_env().map_err(map_runtime_error)?,
-    };
+    let load_options = DraftLoadOptions::new(dense_quant.unwrap_or_default());
     Ok(DraftPlan {
         dir: dir.to_path_buf(),
         tap_layers: config.target_layer_ids.clone(),
@@ -212,161 +207,26 @@ pub(crate) fn load_draft_runtime(
     max_context: usize,
 ) -> Result<DraftRuntime, EngineError> {
     let reader = WeightReader::open(&plan.dir)?;
-    DraftRuntime::load_with_options(
+    let draft = DraftRuntime::load_with_prefix_slots_and_options(
         ctx,
         stream,
         plan.config.clone(),
         &reader,
         compute_dtype,
         1,
+        0,
         max_context,
         plan.load_options,
     )
-    .map_err(map_runtime_error)
-}
-
-/// Per-layer K/V snapshot of sliding sequence-0 ring bytes for speculative
-/// verify rollback.
-pub(crate) struct SlidingRingSnapshot {
-    layers: Vec<SlidingRingLayerSnapshot>,
-    ring_bytes: u64,
-}
-
-struct SlidingRingLayerSnapshot {
-    k: Buffer,
-    v: Buffer,
-}
-
-impl GlimmerModel {
-    /// Allocates reusable sequence-0 sliding-ring snapshot buffers. Returns
-    /// `None` when the model has no sliding-attention layers.
-    pub(crate) fn create_sliding_ring_snapshot(
-        &self,
-        ctx: &Context,
-    ) -> Result<Option<SlidingRingSnapshot>, ModelError> {
-        let Some(layout) = self.sliding else {
-            return Ok(None);
-        };
-        let text = &self.config.text;
-        if text.layer_types.len() != self.weights.layers.len() {
-            return Err(ModelError::Backend(format!(
-                "layer_types has {} entries but model has {} weight layers",
-                text.layer_types.len(),
-                self.weights.layers.len()
-            )));
-        }
-        let row_bytes = self.kv_quant.row_bytes(text.head_dim, self.elem_size)?;
-        let block_tokens = u64::try_from(layout.block_size)
-            .map_err(|_| ModelError::Config("sliding block size exceeds u64".to_string()))?;
-        let kv_heads = u64::try_from(text.num_key_value_heads)
-            .map_err(|_| ModelError::Config("num_key_value_heads exceeds u64".to_string()))?;
-        let block_bytes = block_tokens
-            .checked_mul(kv_heads)
-            .and_then(|count| count.checked_mul(row_bytes))
-            .ok_or_else(|| ModelError::Config("sliding block bytes overflow".to_string()))?;
-        let ring_blocks = u64::try_from(layout.ring_blocks)
-            .map_err(|_| ModelError::Config("sliding ring blocks exceed u64".to_string()))?;
-        let ring_bytes = ring_blocks
-            .checked_mul(block_bytes)
-            .ok_or_else(|| ModelError::Config("sliding ring bytes overflow".to_string()))?;
-        if ring_bytes == 0 {
-            return Err(ModelError::Config(
-                "sliding ring snapshot bytes must be positive".to_string(),
-            ));
-        }
-        let mut layers = Vec::new();
-        for (layer_type, layer) in text.layer_types.iter().zip(&self.weights.layers) {
-            if !matches!(layer_type, LayerType::SlidingAttention) {
-                continue;
-            }
-            if layer.kv_cache.k_cache.len() < ring_bytes
-                || layer.kv_cache.v_cache.len() < ring_bytes
-            {
-                return Err(ModelError::Backend(
-                    "sliding KV ring cache is smaller than sequence-0 snapshot bytes".to_string(),
-                ));
-            }
-            let k = ctx.alloc_buffer(ring_bytes).map_err(backend_error)?;
-            let v = ctx.alloc_buffer(ring_bytes).map_err(backend_error)?;
-            layers.push(SlidingRingLayerSnapshot { k, v });
-        }
-        if layers.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(SlidingRingSnapshot { layers, ring_bytes }))
+    .map_err(map_runtime_error)?;
+    if draft.config().block_size != plan.config.block_size
+        || draft.config().target_layer_ids != plan.tap_layers
+    {
+        return Err(EngineError::Backend(
+            "dflash2 draft runtime config does not match planned sidecar".to_string(),
+        ));
     }
-
-    /// Copies each sliding-layer sequence-0 ring K/V region into the snapshot.
-    /// Ordered on the same stream before the verify forward pass.
-    pub(crate) fn snapshot_sliding_rings(
-        &self,
-        ctx: &Context,
-        stream: &Stream,
-        snapshot: &SlidingRingSnapshot,
-    ) -> Result<(), ModelError> {
-        self.copy_sliding_rings(ctx, stream, snapshot, true)
-    }
-
-    /// Restores the sequence-0 ring K/V regions from the snapshot for
-    /// speculative rejection rollback.
-    pub(crate) fn restore_sliding_rings(
-        &self,
-        ctx: &Context,
-        stream: &Stream,
-        snapshot: &SlidingRingSnapshot,
-    ) -> Result<(), ModelError> {
-        self.copy_sliding_rings(ctx, stream, snapshot, false)
-    }
-
-    fn copy_sliding_rings(
-        &self,
-        ctx: &Context,
-        stream: &Stream,
-        snapshot: &SlidingRingSnapshot,
-        to_snapshot: bool,
-    ) -> Result<(), ModelError> {
-        let mut index = 0usize;
-        for (layer_type, layer) in self
-            .config
-            .text
-            .layer_types
-            .iter()
-            .zip(&self.weights.layers)
-        {
-            if !matches!(layer_type, LayerType::SlidingAttention) {
-                continue;
-            }
-            let target = snapshot.layers.get(index).ok_or_else(|| {
-                ModelError::Backend("sliding ring snapshot layer count mismatch".to_string())
-            })?;
-            index += 1;
-            let (dst_k, dst_v, src_k, src_v) = if to_snapshot {
-                (
-                    &target.k,
-                    &target.v,
-                    &layer.kv_cache.k_cache,
-                    &layer.kv_cache.v_cache,
-                )
-            } else {
-                (
-                    &layer.kv_cache.k_cache,
-                    &layer.kv_cache.v_cache,
-                    &target.k,
-                    &target.v,
-                )
-            };
-            ctx.copy_d2d(stream, dst_k, 0, src_k, 0, snapshot.ring_bytes)
-                .map_err(backend_error)?;
-            ctx.copy_d2d(stream, dst_v, 0, src_v, 0, snapshot.ring_bytes)
-                .map_err(backend_error)?;
-        }
-        if index != snapshot.layers.len() {
-            return Err(ModelError::Backend(
-                "sliding ring snapshot layer count mismatch".to_string(),
-            ));
-        }
-        Ok(())
-    }
+    Ok(draft)
 }
 
 #[cfg(test)]
@@ -511,26 +371,30 @@ mod tests {
 
     #[test]
     fn planned_draft_bytes_accounts_weights_state_workspace_and_taps() {
-        let config = DraftConfig {
-            hidden_size: 32,
-            vocab_size: 64,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: 8,
-            intermediate_size: 64,
-            rms_norm_eps: 1e-6,
-            rope_theta: 10_000.0,
-            sliding_window: 40,
-            block_size: 8,
-            target_layer_ids: vec![0, 1],
-            mask_token_id: 7,
-            conv_kernel_size: 2,
-            conv_group_size: 16,
-            selector_rank: 8,
-            selector_top_k: 4,
-            output_multiplier: 1.0,
-        };
+        let config = DraftConfig::from_json_str(
+            &serde_json::json!({ "is_causal":true, "is_neox_style":true,
+"hidden_size": 32,
+"vocab_size": 64,
+"num_hidden_layers": 2,
+"num_attention_heads": 4,
+"num_key_value_heads": 2,
+"head_dim": 8,
+"intermediate_size": 64,
+"rms_norm_eps": 1e-6,
+"rope_theta": 10_000.0,
+"sliding_window": 40,
+"dflash_config":{"attention_mode":"gqa",
+"block_size": 8,
+"target_layer_ids": vec![0, 1],
+"mask_token_id": 7,
+"conv_kernel_size": 2,
+"conv_group_size": 16,
+"selector_rank": 8,
+"selector_top_k": 4,
+"output_multiplier": 1.0,}})
+            .to_string(),
+        )
+        .expect("valid draft fixture");
         let plan = DraftPlan {
             dir: PathBuf::from("unused"),
             tap_layers: vec![0, 1],

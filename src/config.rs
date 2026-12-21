@@ -165,26 +165,13 @@ impl GlimmerTextConfig {
         require_positive("num_key_value_heads", num_key_value_heads)?;
         require_positive("head_dim", head_dim)?;
         require_positive("max_position_embeddings", max_position_embeddings)?;
-        if !hidden_size.is_multiple_of(num_attention_heads) {
-            return Err(ModelError::Config(format!(
-                "hidden_size {hidden_size} is not a multiple of num_attention_heads {num_attention_heads}"
-            )));
-        }
-        if !num_attention_heads.is_multiple_of(num_key_value_heads) {
-            return Err(ModelError::Config(format!(
-                "num_attention_heads {num_attention_heads} is not a multiple of num_key_value_heads {num_key_value_heads}"
-            )));
-        }
-        if hidden_activation != DEFAULT_ACTIVATION {
-            return Err(ModelError::Unsupported(format!(
-                "unsupported text hidden_activation '{hidden_activation}' (expected {DEFAULT_ACTIVATION})"
-            )));
-        }
-        if head_dim % 2 != 0 {
-            return Err(ModelError::Config(format!(
-                "head_dim {head_dim} must be even for rotary embeddings"
-            )));
-        }
+        Self::validate_attention(
+            hidden_size,
+            num_attention_heads,
+            num_key_value_heads,
+            &hidden_activation,
+            head_dim,
+        )?;
         let rope = parse_text_rope(map)?;
         let layer_types = match map.get("layer_types") {
             None | Some(Value::Null) => default_text_layer_types(num_hidden_layers),
@@ -204,41 +191,23 @@ impl GlimmerTextConfig {
                 "sliding_attention layers require a positive sliding_window".to_string(),
             ));
         }
-        let rms_norm_eps = optional_f64(map, "rms_norm_eps")?.unwrap_or(DEFAULT_RMS_NORM_EPS);
-        let post_norm_eps = optional_f64(map, "post_norm_eps")?.unwrap_or(DEFAULT_POST_NORM_EPS);
-        let final_logit_softcapping = optional_f64(map, "final_logit_softcapping")?
-            .unwrap_or(DEFAULT_FINAL_LOGIT_SOFTCAPPING);
+        let rms_norm_eps = positive_compute_value(map, "rms_norm_eps", DEFAULT_RMS_NORM_EPS)?;
+        let post_norm_eps = positive_compute_value(map, "post_norm_eps", DEFAULT_POST_NORM_EPS)?;
+        let final_logit_softcapping = positive_compute_value(
+            map,
+            "final_logit_softcapping",
+            DEFAULT_FINAL_LOGIT_SOFTCAPPING,
+        )?;
         let qk_scale_factor =
-            optional_f64(map, "qk_scale_factor")?.unwrap_or(DEFAULT_QK_SCALE_FACTOR);
+            positive_compute_value(map, "qk_scale_factor", DEFAULT_QK_SCALE_FACTOR)?;
         let output_multiplier =
-            optional_f64(map, "output_multiplier")?.unwrap_or(DEFAULT_OUTPUT_MULTIPLIER);
+            positive_compute_value(map, "output_multiplier", DEFAULT_OUTPUT_MULTIPLIER)?;
         let initializer_range =
             optional_f64(map, "initializer_range")?.unwrap_or(DEFAULT_INITIALIZER_RANGE);
-        require_positive_f64("rms_norm_eps", rms_norm_eps)?;
-        require_positive_f64("post_norm_eps", post_norm_eps)?;
-        require_positive_f64("final_logit_softcapping", final_logit_softcapping)?;
-        require_positive_f64("qk_scale_factor", qk_scale_factor)?;
-        require_positive_f64("output_multiplier", output_multiplier)?;
         require_non_negative_f64("initializer_range", initializer_range)?;
-        let attention_dropout = optional_f64(map, "attention_dropout")?.unwrap_or(0.0);
-        if !attention_dropout.is_finite() || !(0.0..=1.0).contains(&attention_dropout) {
-            return Err(ModelError::Config(format!(
-                "attention_dropout {attention_dropout} must be within [0, 1]"
-            )));
-        }
-        let attention_bias = optional_bool(map, "attention_bias")?.unwrap_or(false);
-        if attention_bias {
-            return Err(ModelError::Unsupported(
-                "attention_bias=true is not supported for MuseGlimmer text attention".to_string(),
-            ));
-        }
-        let tie_word_embeddings = optional_bool(map, "tie_word_embeddings")?.unwrap_or(false);
-        if tie_word_embeddings {
-            return Err(ModelError::Unsupported(
-                "tie_word_embeddings=true is not supported; lm_head is a separate weight"
-                    .to_string(),
-            ));
-        }
+        let initializer_range = compute_value("initializer_range", initializer_range)?;
+        let (attention_dropout, attention_bias, tie_word_embeddings) =
+            Self::parse_attention_options(map)?;
         let use_cache = optional_bool(map, "use_cache")?.unwrap_or(true);
         let bos_token_id = optional_token_id(map, "bos_token_id")?.unwrap_or(DEFAULT_BOS_TOKEN_ID);
         let eos_token_ids = parse_eos_token_ids(map)?;
@@ -261,9 +230,9 @@ impl GlimmerTextConfig {
             head_dim,
             hidden_activation,
             max_position_embeddings,
-            initializer_range: initializer_range as f32,
-            rms_norm_eps: rms_norm_eps as f32,
-            post_norm_eps: post_norm_eps as f32,
+            initializer_range,
+            rms_norm_eps,
+            post_norm_eps,
             use_cache,
             bos_token_id,
             eos_token_ids,
@@ -273,13 +242,70 @@ impl GlimmerTextConfig {
             rope_type: rope.kind,
             layer_rope_theta,
             attention_bias,
-            attention_dropout: attention_dropout as f32,
+            attention_dropout,
             sliding_window,
             layer_types,
-            final_logit_softcapping: final_logit_softcapping as f32,
-            qk_scale_factor: qk_scale_factor as f32,
-            output_multiplier: output_multiplier as f32,
+            final_logit_softcapping,
+            qk_scale_factor,
+            output_multiplier,
         })
+    }
+
+    fn validate_attention(
+        hidden_size: usize,
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+        hidden_activation: &str,
+        head_dim: usize,
+    ) -> Result<(), ModelError> {
+        if !hidden_size.is_multiple_of(num_attention_heads) {
+            return Err(ModelError::Config(format!(
+                "hidden_size {hidden_size} is not a multiple of num_attention_heads {num_attention_heads}"
+            )));
+        }
+        if !num_attention_heads.is_multiple_of(num_key_value_heads) {
+            return Err(ModelError::Config(format!(
+                "num_attention_heads {num_attention_heads} is not a multiple of num_key_value_heads {num_key_value_heads}"
+            )));
+        }
+        if hidden_activation != DEFAULT_ACTIVATION {
+            return Err(ModelError::Unsupported(format!(
+                "unsupported text hidden_activation '{hidden_activation}' (expected {DEFAULT_ACTIVATION})"
+            )));
+        }
+        if !head_dim.is_multiple_of(2) {
+            return Err(ModelError::Config(format!(
+                "head_dim {head_dim} must be even for rotary embeddings"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_attention_options(map: &Map<String, Value>) -> Result<(f32, bool, bool), ModelError> {
+        let attention_dropout = optional_f64(map, "attention_dropout")?.unwrap_or(0.0);
+        if !attention_dropout.is_finite() || !(0.0..=1.0).contains(&attention_dropout) {
+            return Err(ModelError::Config(format!(
+                "attention_dropout {attention_dropout} must be within [0, 1]"
+            )));
+        }
+        let attention_bias = optional_bool(map, "attention_bias")?.unwrap_or(false);
+        if attention_bias {
+            return Err(ModelError::Unsupported(
+                "attention_bias=true is not supported for MuseGlimmer text attention".to_string(),
+            ));
+        }
+        let tie_word_embeddings = optional_bool(map, "tie_word_embeddings")?.unwrap_or(false);
+        if tie_word_embeddings {
+            return Err(ModelError::Unsupported(
+                "tie_word_embeddings=true is not supported; lm_head is a separate weight"
+                    .to_string(),
+            ));
+        }
+        Ok((
+            compute_value("attention_dropout", attention_dropout)?,
+            attention_bias,
+            tie_word_embeddings,
+        ))
     }
 }
 
@@ -628,6 +654,28 @@ fn require_positive(name: &str, value: usize) -> Result<(), ModelError> {
         return Err(ModelError::Config(format!("{name} must be positive")));
     }
     Ok(())
+}
+
+// The config is decoded as f64, but the backend consumes these fields as f32.
+// Reject values that would turn into zero or infinity at the device boundary.
+fn compute_value(name: &str, value: f64) -> Result<f32, ModelError> {
+    let rounded = value as f32;
+    if !rounded.is_finite() || (value.abs() > 0.0 && rounded.abs() <= 0.0) {
+        return Err(ModelError::Config(format!(
+            "{name} {value} is outside the supported f32 range"
+        )));
+    }
+    Ok(rounded)
+}
+
+fn positive_compute_value(
+    map: &Map<String, Value>,
+    name: &str,
+    default: f64,
+) -> Result<f32, ModelError> {
+    let value = optional_f64(map, name)?.unwrap_or(default);
+    require_positive_f64(name, value)?;
+    compute_value(name, value)
 }
 
 fn require_positive_f64(name: &str, value: f64) -> Result<(), ModelError> {

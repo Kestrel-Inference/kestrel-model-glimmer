@@ -15,6 +15,7 @@ use kestrel_model_glimmer::{GlimmerConfig, model_tensor_specs};
 use serde_json::{Map, Value, json};
 
 pub mod naive;
+pub mod raw;
 pub mod vision_naive;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);

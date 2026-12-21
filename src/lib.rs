@@ -17,7 +17,6 @@ pub mod config;
 mod dflash2;
 pub mod engine;
 mod forward;
-mod forward_quant;
 mod inputs;
 mod kv_layout;
 mod kv_quant;

@@ -247,7 +247,8 @@ fn convert_integer(value: &Value) -> Option<Value> {
     if float.is_finite()
         && float.fract() == 0.0
         && float >= i64::MIN as f64
-        && float <= i64::MAX as f64
+        // i64::MAX rounds up to 2^63 in f64. The upper bound is exclusive.
+        && float < -(i64::MIN as f64)
     {
         return Some(Value::Number(serde_json::Number::from(float as i64)));
     }
@@ -288,4 +289,21 @@ fn schema_type(schema: Option<&Value>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod integer_tests {
+    use super::convert_integer;
+    use serde_json::json;
+
+    #[test]
+    fn reject_float_at_exclusive_integer_limit() {
+        assert!(convert_integer(&json!(9223372036854775808.0)).is_none());
+        assert_eq!(
+            convert_integer(&json!(-9223372036854775808.0)),
+            Some(json!(i64::MIN))
+        );
+        assert_eq!(convert_integer(&json!(i64::MAX)), Some(json!(i64::MAX)));
+        assert!(convert_integer(&json!(3.5)).is_none());
+    }
 }
